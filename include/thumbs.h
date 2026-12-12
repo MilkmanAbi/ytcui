@@ -18,7 +18,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <cctype>
+#include <filesystem>
+#include <cerrno>
 #include "termcaps.h"
+#include "core/proc.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <termios.h>
@@ -33,10 +36,9 @@
 
 namespace ytui {
 
-// Color pairs 1-16 are reserved for UI elements (Color::BG … Color::DESC).
-// Pairs 17-272 are reserved for thumbnail 256-color rendering.
-// THUMB_COLOR_BASE + N maps color index N (0-255) → pair (17+N).
-constexpr int THUMB_COLOR_BASE = 18;
+// Color pairs 1-18 are reserved for UI/selection/QR elements.
+// Thumbnail colors are mapped into the legacy slots from THUMB_COLOR_BASE to 255.
+constexpr int THUMB_COLOR_BASE = 19;
 
 // ─── Structured cell returned by render_color() ───────────────────────────────
 struct ThumbCell {
@@ -48,6 +50,39 @@ using ThumbData = std::vector<ThumbLine>;
 
 class Thumbnails {
 public:
+    // ── Render-output cache ──────────────────────────────────────────────────
+    // render_color()/render()/render_graphics() are called from TUI::render(),
+    // which runs every frame (~30fps while the app is idling on input) for
+    // whichever single thumbnail is currently visible. Without caching, that
+    // meant re-forking a chafa subprocess and re-parsing its output ~30 times
+    // a SECOND for an image that never changed — chafa running "constantly",
+    // eating enough of the frame budget that getch() polling fell behind and
+    // keypresses felt dropped/delayed/needed a second press to register. The
+    // image data for a given (video_id, cols, rows[, mode]) never changes
+    // once downloaded, so a tiny cache keyed on exactly that eliminates the
+    // redundant work entirely: chafa now runs once per thumbnail size, not
+    // once per frame. Capped at a handful of entries — only ever a couple of
+    // distinct thumbnails are visible in a session at a time (the selected
+    // result, or a playlist item), so this is not an unbounded-growth risk.
+    template <typename T>
+    struct RenderCache {
+        struct Entry { std::string key; T value; };
+        std::vector<Entry> entries;
+        static constexpr size_t kMax = 12;
+
+        const T* find(const std::string& key) const {
+            for (auto& e : entries) if (e.key == key) return &e.value;
+            return nullptr;
+        }
+        void put(const std::string& key, T value) {
+            entries.push_back({key, std::move(value)});
+            if (entries.size() > kMax) entries.erase(entries.begin());
+        }
+    };
+    static std::string cache_key(const std::string& id, int cols, int rows, int mode = 0) {
+        return id + '|' + std::to_string(cols) + 'x' + std::to_string(rows) + '|' + std::to_string(mode);
+    }
+
     // ── Cache ────────────────────────────────────────────────────────────────
     static std::string cache_dir() {
         const char* xdg = getenv("XDG_CACHE_HOME");
@@ -60,8 +95,12 @@ public:
         return dir;
     }
 
+    static bool valid_id(const std::string& id) {
+        return !id.empty() && id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
+    }
+
     static std::string thumb_path(const std::string& video_id) {
-        return cache_dir() + "/" + video_id + ".jpg";
+        return valid_id(video_id) ? cache_dir() + "/" + video_id + ".jpg" : std::string{};
     }
 
     static bool is_cached(const std::string& video_id) {
@@ -76,7 +115,7 @@ public:
 
     // ── Download (async, fork+exec) ──────────────────────────────────────────
     static void download_async(const std::string& video_id, const std::string& url) {
-        if (url.empty() || video_id.empty() || is_cached(video_id)) return;
+        if (url.empty() || !valid_id(video_id) || is_cached(video_id)) return;
         mkdir_p(cache_dir());
         std::string path = thumb_path(video_id);
         std::string hq   = "https://i.ytimg.com/vi/" + video_id + "/hqdefault.jpg";
@@ -84,11 +123,19 @@ public:
         if (pid == 0) {
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) { dup2(dn,0); dup2(dn,1); dup2(dn,2); close(dn); }
-            std::string sh =
-                "curl -sL -o '" + path + "' --max-time 8 '" + url + "' && "
-                "[ $(stat -c%s '" + path + "' 2>/dev/null || echo 0) -gt 1024 ] || "
-                "curl -sL -o '" + path + "' --max-time 8 '" + hq + "'";
-            execlp("sh", "sh", "-c", sh.c_str(), nullptr);
+            pid_t curl = fork();
+            if (curl == 0) {
+                execlp("curl", "curl", "-fsL", "--proto", "=https,http", "-o", path.c_str(),
+                       "--max-time", "8", "--", url.c_str(), nullptr);
+                _exit(127);
+            }
+            int status = 0;
+            if (curl > 0) while (waitpid(curl, &status, 0) < 0 && errno == EINTR) {}
+            struct stat st{};
+            if (curl > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+                stat(path.c_str(), &st) == 0 && st.st_size > 1024) _exit(0);
+            execlp("curl", "curl", "-fsL", "--proto", "=https,http", "-o", path.c_str(),
+                   "--max-time", "8", "--", hq.c_str(), nullptr);
             _exit(1);
         }
         (void)pid;
@@ -167,40 +214,40 @@ public:
     // Called only when COLORS >= 256 && COLOR_PAIRS >= THUMB_COLOR_BASE + 256.
     static ThumbData render_color(const std::string& video_id, int cols, int rows) {
         if (!is_cached(video_id) || cols <= 0 || rows <= 0) return {};
+        static RenderCache<ThumbData> cache;
+        std::string key = cache_key(video_id, cols, rows, /*mode=*/0);
+        if (const ThumbData* hit = cache.find(key)) return *hit;
+
         std::string path = thumb_path(video_id);
-        char cmd[1024];
-        // In non-UTF-8 locales the Unicode block glyphs chafa emits by default
-        // arrive as multibyte garbage (seen on bobcat / Latin-1 mlterm), so
-        // restrict chafa to plain ASCII symbols there.
-        const char* sym = TermCaps::get().unicode ? "" : "--symbols ascii ";
-        snprintf(cmd, sizeof(cmd),
-            "chafa -s %dx%d --animate=off --colors=256 --format=symbols %s'%s' 2>/dev/null",
-            cols, rows, sym, path.c_str());
-        std::string raw;
-        FILE* pipe = popen(cmd, "r");
-        if (!pipe) return {};
-        char buf[4096];
-        while (fgets(buf, sizeof(buf), pipe)) raw += buf;
-        pclose(pipe);
-        return parse_ansi(raw);
+        std::vector<std::string> args{"chafa", "-s", std::to_string(cols) + "x" + std::to_string(rows),
+                                      "--animate=off", "--colors=256", "--format=symbols"};
+        if (!TermCaps::get().unicode) args.insert(args.end(), {"--symbols", "ascii"});
+        args.insert(args.end(), {"--", path});
+        auto rendered = ytcui::proc::run(args, 5000, 16u * 1024 * 1024);
+        if (!rendered.ok()) return {};
+        const auto& raw = rendered.out;
+        ThumbData result = parse_ansi(raw);
+        cache.put(key, result);
+        return result;
     }
 
     // ── render: monochrome fallback (--colors=none) ───────────────────────────
     // Zero ANSI sequences — safe to feed directly into ncurses addstr().
     static std::string render(const std::string& video_id, int cols, int rows) {
         if (!is_cached(video_id) || cols <= 0 || rows <= 0) return "";
+        static RenderCache<std::string> cache;
+        std::string key = cache_key(video_id, cols, rows, /*mode=*/1);
+        if (const std::string* hit = cache.find(key)) return *hit;
+
         std::string path = thumb_path(video_id);
-        char cmd[1024];
-        const char* sym = TermCaps::get().unicode ? "" : "--symbols ascii ";
-        snprintf(cmd, sizeof(cmd),
-            "chafa -s %dx%d --animate=off --colors=none %s'%s' 2>/dev/null",
-            cols, rows, sym, path.c_str());
-        std::string result;
-        FILE* pipe = popen(cmd, "r");
-        if (!pipe) return "";
-        char buf[4096];
-        while (fgets(buf, sizeof(buf), pipe)) result += buf;
-        pclose(pipe);
+        std::vector<std::string> args{"chafa", "-s", std::to_string(cols) + "x" + std::to_string(rows),
+                                      "--animate=off", "--colors=none"};
+        if (!TermCaps::get().unicode) args.insert(args.end(), {"--symbols", "ascii"});
+        args.insert(args.end(), {"--", path});
+        auto rendered = ytcui::proc::run(args, 5000, 16u * 1024 * 1024);
+        if (!rendered.ok()) return "";
+        std::string result = std::move(rendered.out);
+        cache.put(key, result);
         return result;
     }
 
@@ -316,6 +363,11 @@ public:
             long ms = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000;
             if (ms > timeout_ms) break;
         }
+        // Discard any unread straggler bytes before handing the tty back to
+        // cooked mode — see the matching fix in termcaps.cpp::run_queries for
+        // why (a late reply here would otherwise leak into ncurses as garbage
+        // keystrokes once initscr() starts reading).
+        tcflush(STDIN_FILENO, TCIFLUSH);
         tcsetattr(STDIN_FILENO, TCSANOW, &old);
 
         // Parse "\033[6;H;Wt"
@@ -372,6 +424,7 @@ public:
                     + (now.tv_usec - start.tv_usec) / 1000;
             if (ms > timeout_ms) break;
         }
+        tcflush(STDIN_FILENO, TCIFLUSH);   // drop any straggler bytes (see run_queries)
         tcsetattr(STDIN_FILENO, TCSANOW, &old);
         // Response is like ESC[?62;4;6;9;...c  — ";4" / "?...;4;" means sixel.
         if (resp.find(";4;") != std::string::npos ||
@@ -390,12 +443,15 @@ public:
                                         int cols, int rows) {
         if (mode == Gfx::None || mode == Gfx::Blocks) return "";
         if (!is_cached(video_id) || cols <= 0 || rows <= 0) return "";
+        static RenderCache<std::string> cache;
+        std::string key = cache_key(video_id, cols, rows, /*mode=*/100 + (int)mode);
+        if (const std::string* hit = cache.find(key)) return *hit;
         std::string path = thumb_path(video_id);
 
 #ifdef USE_LIBSIXEL
         if (mode == Gfx::Sixel) {
             std::string s = sixel_encode_file(path, cols, rows);
-            if (!s.empty()) return s;
+            if (!s.empty()) { cache.put(key, s); return s; }
             // fall through to chafa if libsixel failed
         }
 #endif
@@ -408,20 +464,14 @@ public:
         }
         // If we learned the real cell size, pass it as --font-ratio so chafa's
         // pixel sizing matches the terminal instead of its piped-mode guess.
-        char ratio[48] = "";
+        std::vector<std::string> args{"chafa", "-s", std::to_string(cols) + "x" + std::to_string(rows),
+                                      "--animate=off", std::string("--format=") + fmt};
         if (cell_px_w() > 0 && cell_px_h() > 0)
-            snprintf(ratio, sizeof(ratio), "--font-ratio=%d/%d ", cell_px_w(), cell_px_h());
-        char cmd[1024];
-        snprintf(cmd, sizeof(cmd),
-            "chafa -s %dx%d --animate=off %s--format=%s '%s' 2>/dev/null",
-            cols, rows, ratio, fmt, path.c_str());
-        std::string out;
-        FILE* pipe = popen(cmd, "r");
-        if (!pipe) return "";
-        char buf[8192];
-        size_t got;
-        while ((got = fread(buf, 1, sizeof(buf), pipe)) > 0) out.append(buf, got);
-        pclose(pipe);
+            args.push_back("--font-ratio=" + std::to_string(cell_px_w()) + "/" + std::to_string(cell_px_h()));
+        args.insert(args.end(), {"--", path});
+        auto rendered = ytcui::proc::run(args, 5000, 16u * 1024 * 1024);
+        if (!rendered.ok()) return "";
+        auto out = std::move(rendered.out);
         return out;
     }
 
@@ -474,8 +524,8 @@ private:
 #endif
 
     static void mkdir_p(const std::string& path) {
-        std::string cmd = "mkdir -p '" + path + "'";
-        int r = system(cmd.c_str()); (void)r;
+        std::error_code ec;
+        std::filesystem::create_directories(path, ec);
     }
 };
 
