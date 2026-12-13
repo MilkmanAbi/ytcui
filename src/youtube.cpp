@@ -1,177 +1,241 @@
 #include "youtube.h"
 #include "log.h"
+#include "core/proc.h"
+#include "core/text.h"
+#include "ytcui-dl/ytfast.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <climits>
 #include <cstdio>
-#include <array>
-#include <sstream>
-#include <stdexcept>
-#include <cstdlib>
-#include <wchar.h>
-
-// ─── ytcui-dl backend ──────────────────────────────────────────────────────────
-#ifdef USE_YTCUIDL
-#include "ytcui-dl/ytfast.h"
-#endif
-
-using json = nlohmann::json;
+#include <unordered_set>
 
 namespace ytui {
 
-YouTube::YouTube() {}
-YouTube::~YouTube() {}
+struct YouTube::Search {
+    SearchRequest request;
+    ytfast::SearchCursor cursor;             // built-in client
+    bool use_ytdlp = false;
+    int  ytdlp_offset = 0;                   // results already asked of yt-dlp
+    bool ytdlp_done = false;
+    std::unordered_set<std::string> seen;    // ids handed out, either way
+};
 
-bool YouTube::is_available() {
-#ifdef USE_YTCUIDL
-    return true;  // built-in — always available
-#else
-    return system("which yt-dlp > /dev/null 2>&1") == 0;
-#endif
-}
+YouTube::YouTube() = default;
+YouTube::~YouTube() = default;
+
+bool YouTube::is_available() { return true; }  // built in
 
 bool YouTube::configure_cookies(const std::string& path) {
-#ifdef USE_YTCUIDL
     auto& client = ytfast::InnertubeClient::get_instance();
     client.clear_cookies();
     return path.empty() || client.set_cookies_file(path);
-#else
-    return path.empty();
-#endif
 }
 
 void YouTube::shutdown() {
-#ifdef USE_YTCUIDL
     // Stop and join the background prefetch worker so it cannot run during
     // curl/global teardown (the macOS "pointer being freed" abort).
     ytfast::shutdown();
-#endif
 }
 
-static std::string sanitize_utf8(const std::string& s) {
+// Titles end up in JSON files and on the terminal, so only valid UTF-8 and no
+// control characters get through.
+static std::string clean(const std::string& s) {
     std::string out;
     out.reserve(s.size());
-    const unsigned char* p = (const unsigned char*)s.c_str();
-    const unsigned char* end = p + s.size();
-    while (p < end) {
-        if (*p < 0x80) {
-            if (*p >= 32 || *p == '\t' || *p == '\n') out += (char)*p;
-            p++;
-        } else if ((*p & 0xE0) == 0xC0 && p+1 < end && (p[1]&0xC0)==0x80) { out.append((const char*)p,2); p+=2; }
-        else if ((*p & 0xF0) == 0xE0 && p+2 < end && (p[1]&0xC0)==0x80 && (p[2]&0xC0)==0x80) { out.append((const char*)p,3); p+=3; }
-        else if ((*p & 0xF8) == 0xF0 && p+3 < end && (p[1]&0xC0)==0x80 && (p[2]&0xC0)==0x80 && (p[3]&0xC0)==0x80) { out.append((const char*)p,4); p+=4; }
-        else p++;
+    for (uint32_t cp : ytcui::txt::decode_utf8(s)) {
+        if (cp == '\t' || cp == '\n') out += (char)cp;
+        else if (cp >= 32 && cp != 0x7f && cp != 0xfffd) out += ytcui::txt::encode_utf8(cp);
     }
     return out;
 }
 
-std::string YouTube::format_views(long long views) {
-    if (views >= 1000000000) { char buf[32]; snprintf(buf,sizeof(buf),"%.2fB",views/1e9); return buf; }
-    if (views >= 1000000)    { char buf[32]; snprintf(buf,sizeof(buf),"%.2fM",views/1e6); return buf; }
-    if (views >= 1000)       { char buf[32]; snprintf(buf,sizeof(buf),"%.2fK",views/1e3); return buf; }
-    return std::to_string(views);
-}
-
-std::string YouTube::format_duration(int secs) {
-    if (secs <= 0) return "0:00";
-    int h = secs/3600, m = (secs%3600)/60, s = secs%60;
+static std::string format_views(long long views) {
     char buf[32];
-    if (h > 0) snprintf(buf,sizeof(buf),"%d:%02d:%02d",h,m,s);
-    else        snprintf(buf,sizeof(buf),"%d:%02d",m,s);
+    if (views >= 1000000000)   snprintf(buf, sizeof(buf), "%.2fB", views / 1e9);
+    else if (views >= 1000000) snprintf(buf, sizeof(buf), "%.2fM", views / 1e6);
+    else if (views >= 1000)    snprintf(buf, sizeof(buf), "%.2fK", views / 1e3);
+    else return std::to_string(views);
     return buf;
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-// BACKEND: ytcui-dl
-// ═════════════════════════════════════════════════════════════════════════════
-#ifdef USE_YTCUIDL
+static std::string format_duration(int secs) {
+    if (secs <= 0) return "0:00";
+    int h = secs / 3600, m = (secs % 3600) / 60, s = secs % 60;
+    char buf[32];
+    if (h > 0) snprintf(buf, sizeof(buf), "%d:%02d:%02d", h, m, s);
+    else       snprintf(buf, sizeof(buf), "%d:%02d", m, s);
+    return buf;
+}
 
-std::vector<Video> YouTube::search(const std::string& query, int max_results,
-                                    const std::string& /* cookie_args */,
-                                    const std::string& sort_by,
-                                    const std::string& /* filter_type */,
-                                    const std::string& filter_dur) {
-    std::vector<Video> videos;
-    Log::write("[ytcui-dl] search: '%s' (max %d, sort=%s)", query.c_str(), max_results,
-               sort_by.empty() ? "relevance" : sort_by.c_str());
+long long age_seconds(const std::string& text) {
+    size_t i = text.find_first_of("0123456789");
+    if (i == std::string::npos || text.find("ago") == std::string::npos) return -1;
+    long long n = 0;
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9' && n < 1000000)
+        n = n * 10 + (text[i++] - '0');
+    while (i < text.size() && text[i] == ' ') ++i;
+    static const struct { const char* name; long long secs; } units[] = {
+        {"second", 1}, {"minute", 60}, {"hour", 3600}, {"day", 86400},
+        {"week", 604800}, {"month", 2629800}, {"year", 31557600},
+    };
+    for (const auto& u : units)
+        if (text.compare(i, std::string(u.name).size(), u.name) == 0) return n * u.secs;
+    return -1;
+}
 
-    try {
-        auto results = ytfast::yt_search(query, max_results);
-        for (auto& r : results) {
-            Video v;
-            v.id               = r.id;
-            v.title            = sanitize_utf8(r.title);
-            v.channel          = sanitize_utf8(r.channel);
-            v.channel_id       = r.channel_id;
-            v.thumbnail_url    = r.thumbnail_url;
-            v.description      = sanitize_utf8(r.description);
-            v.duration_seconds = r.duration_secs;
-            v.duration         = r.duration_str.empty() ? format_duration(r.duration_secs) : r.duration_str;
-            v.url              = r.url.empty() ? "https://www.youtube.com/watch?v=" + r.id : r.url;
-            v.is_live          = r.is_live;
-            v.view_count       = r.view_count > 0 ? format_views(r.view_count) : "N/A";
-            v.view_count_raw   = static_cast<int64_t>(r.view_count);
-            v.upload_date      = r.upload_date;
-            if (!v.id.empty()) {
-                Log::write("[ytcui-dl]   [%s] %s (%s)", v.id.c_str(), v.title.c_str(), v.duration.c_str());
-                videos.push_back(std::move(v));
-            }
-        }
-        Log::write("[ytcui-dl] search returned %zu results", videos.size());
-    } catch (const std::exception& e) {
-        Log::write("[ytcui-dl] search error: %s", e.what());
-    }
+static Video from_builtin(const ytfast::VideoInfo& r) {
+    Video v;
+    v.id               = r.id;
+    v.title            = clean(r.title);
+    v.channel          = clean(r.channel);
+    v.channel_id       = r.channel_id;
+    v.thumbnail_url    = r.thumbnail_url;
+    v.description      = clean(r.description);
+    v.duration_seconds = r.duration_secs;
+    v.duration         = r.duration_str.empty() ? format_duration(r.duration_secs) : r.duration_str;
+    v.url              = "https://www.youtube.com/watch?v=" + r.id;
+    v.is_live          = r.is_live;
+    v.view_count       = r.view_count > 0 ? format_views(r.view_count) : "N/A";
+    v.view_count_raw   = r.view_count;
+    v.upload_date      = r.upload_date;
+    return v;
+}
 
-    // Client-side sort (InnerTube params are fixed; we sort the returned list).
-    if (sort_by == "date") {
-        std::sort(videos.begin(), videos.end(), [](const Video& a, const Video& b) {
-            return a.upload_date > b.upload_date;
-        });
-    } else if (sort_by == "view_count") {
-        std::sort(videos.begin(), videos.end(), [](const Video& a, const Video& b) {
-            return a.view_count_raw > b.view_count_raw;
-        });
-    }
+// ── Search ────────────────────────────────────────────────────────────────────
 
-    // Client-side duration filter.
-    if (filter_dur == "short") {
-        videos.erase(std::remove_if(videos.begin(), videos.end(),
-            [](const Video& v) { return v.duration_seconds <= 0 || v.duration_seconds >= 240; }),
-            videos.end());
-    } else if (filter_dur == "long") {
-        videos.erase(std::remove_if(videos.begin(), videos.end(),
-            [](const Video& v) { return v.duration_seconds <= 1200; }),
-            videos.end());
-    }
-
+std::vector<Video> YouTube::search(const SearchRequest& request) {
+    search_ = std::make_unique<Search>();
+    search_->request = request;
+    search_->cursor.query = request.query;
+    search_->cursor.params = ytfast::search_params(
+        request.sort_by == "view_count",
+        request.filter_dur == "short" ? ytfast::SearchFilter::Short
+        : request.filter_dur == "long" ? ytfast::SearchFilter::Long
+        : ytfast::SearchFilter::None);
+    // yt-dlp's search listing has no dates to sort by.
+    search_->use_ytdlp = request.backend == BackendKind::YtDlp && request.sort_by != "date";
+    Log::write("search: '%s' (max %d, sort=%s, length=%s, via %s)", request.query.c_str(),
+               request.count, request.sort_by.empty() ? "relevance" : request.sort_by.c_str(),
+               request.filter_dur.empty() ? "any" : request.filter_dur.c_str(),
+               search_->use_ytdlp ? "yt-dlp" : "ytcui-dl");
+    auto videos = search_more(request.count);
+    if (!videos.empty()) ytfast::yt_prefetch(videos.front().id);
     return videos;
 }
 
-std::string YouTube::get_stream_url(const std::string& video_id, bool audio_only) {
-    try {
-        return audio_only ? ytfast::yt_best_audio(video_id)
-                          : ytfast::yt_best_video_stream(video_id, 1080);
-    } catch (const std::exception& e) {
-        Log::write("[ytcui-dl] get_stream_url error: %s", e.what());
-        return "";
+std::vector<Video> YouTube::search_more(int count) {
+    error_.clear();
+    if (!search_ || count <= 0) return {};
+
+    std::vector<Video> page;
+    if (search_->use_ytdlp) {
+        page = ytdlp_page(count);
+        if (page.empty() && !error_.empty() && search_->request.failover) {
+            Log::write("yt-dlp search failed (%s); using ytcui-dl", error_.c_str());
+            search_->use_ytdlp = false;
+            error_.clear();
+        }
     }
+    if (!search_->use_ytdlp) page = builtin_page(count);
+
+    if (search_->request.sort_by == "date") {
+        // The server ignores its date sort these days, so order what we have.
+        auto age = [](const Video& v) {
+            if (v.is_live) return 0LL;
+            long long a = age_seconds(v.upload_date);
+            return a < 0 ? LLONG_MAX : a;
+        };
+        std::stable_sort(page.begin(), page.end(),
+                         [&](const Video& a, const Video& b) { return age(a) < age(b); });
+    }
+    Log::write("search returned %zu results%s%s", page.size(),
+               error_.empty() ? "" : ": ", error_.c_str());
+    return page;
 }
+
+bool YouTube::has_more() const {
+    if (!search_) return false;
+    if (search_->use_ytdlp) return !search_->ytdlp_done;
+    return !search_->cursor.done || !search_->cursor.spare.empty();
+}
+
+std::vector<Video> YouTube::builtin_page(int count) {
+    auto& client = ytfast::InnertubeClient::get_instance();
+    std::vector<Video> out;
+    // Loop because results already shown by yt-dlp are dropped here.
+    while ((int)out.size() < count) {
+        auto batch = client.search_more(search_->cursor, count - (int)out.size());
+        for (const auto& r : batch)
+            if (search_->seen.insert(r.id).second) out.push_back(from_builtin(r));
+        if (batch.empty() || !search_->cursor.error.empty()) break;
+    }
+    error_ = search_->cursor.error;
+    return out;
+}
+
+std::vector<Video> YouTube::ytdlp_page(int count) {
+    const auto& q = search_->request;
+    const std::string url = "https://www.youtube.com/results?search_query=" +
+        ytfast::HttpClient::url_encode(q.query) + "&sp=" +
+        ytfast::HttpClient::url_encode(search_->cursor.params);
+    const int first = search_->ytdlp_offset + 1, last = search_->ytdlp_offset + count;
+
+    std::vector<std::string> args{q.ytdlp_path, "--dump-single-json", "--flat-playlist",
+                                  "--no-warnings", "--playlist-items",
+                                  std::to_string(first) + ":" + std::to_string(last)};
+    if (!q.cookies_file.empty())  args.insert(args.end(), {"--cookies", q.cookies_file});
+    else if (!q.browser.empty())  args.insert(args.end(), {"--cookies-from-browser", q.browser});
+    args.insert(args.end(), {"--", url});
+
+    auto result = ytcui::proc::run(args, 45000);
+    if (!result.ran)           { error_ = "yt-dlp not found"; return {}; }
+    if (result.timed_out)      { error_ = "yt-dlp timed out"; return {}; }
+
+    std::vector<Video> out;
+    try {
+        const auto root = nlohmann::json::parse(result.out);
+        const auto entries = root.value("entries", nlohmann::json::array());
+        for (const auto& e : entries) {
+            auto text = [&](const char* key) {
+                return e.contains(key) && e[key].is_string() ? e[key].get<std::string>() : std::string();
+            };
+            auto number = [&](const char* key) {
+                return e.contains(key) && e[key].is_number() ? (long long)e[key].get<double>() : 0LL;
+            };
+            Video v;
+            v.id = text("id");
+            if (v.id.empty() || !search_->seen.insert(v.id).second) continue;
+            v.title      = clean(text("title"));
+            v.channel    = clean(text("channel"));
+            if (v.channel.empty()) v.channel = clean(text("uploader"));
+            v.channel_id = text("channel_id");
+            v.url        = "https://www.youtube.com/watch?v=" + v.id;
+            v.thumbnail_url    = "https://i.ytimg.com/vi/" + v.id + "/maxresdefault.jpg";
+            v.duration_seconds = (int)number("duration");
+            v.duration         = format_duration(v.duration_seconds);
+            v.is_live          = text("live_status") == "is_live";
+            v.view_count_raw   = number("view_count");
+            v.view_count       = v.view_count_raw > 0 ? format_views(v.view_count_raw) : "N/A";
+            out.push_back(std::move(v));
+        }
+        search_->ytdlp_offset = last;
+        search_->ytdlp_done = (int)entries.size() < count;
+    } catch (const std::exception&) {
+        // No usable JSON; yt-dlp's own message is the useful part.
+        std::string why = result.err.substr(0, result.err.find('\n'));
+        error_ = why.empty() ? "yt-dlp gave no results" : clean(why.substr(0, 200));
+    }
+    return out;
+}
+
+// ── Single video ──────────────────────────────────────────────────────────────
 
 std::optional<Video> YouTube::get_video_info(const std::string& video_id) {
     try {
         auto info = ytfast::yt_get_formats(video_id);
-        Video v;
-        v.id               = info.id;
-        v.title            = sanitize_utf8(info.title);
-        v.channel          = sanitize_utf8(info.channel);
-        v.channel_id       = info.channel_id;
-        v.thumbnail_url    = info.thumbnail_url;
-        v.description      = sanitize_utf8(info.description);
-        v.duration_seconds = info.duration_secs;
-        v.duration         = info.duration_str;
-        v.url              = info.url;
-        v.is_live          = info.is_live;
-        v.view_count       = info.view_count > 0 ? format_views(info.view_count) : "N/A";
-        v.upload_date      = info.upload_date;
+        if (info.id.empty() || info.title.empty()) return std::nullopt;
+        Video v = from_builtin(info);
+        v.is_live = info.is_live_now;   // is_live stays set on finished streams
         return v;
     } catch (const std::exception& e) {
         Log::write("[ytcui-dl] get_video_info error: %s", e.what());
@@ -179,12 +243,10 @@ std::optional<Video> YouTube::get_video_info(const std::string& video_id) {
     }
 }
 
-std::string YouTube::exec_ytdlp(const std::vector<std::string>&) { return ""; }
-Video       YouTube::parse_video_json(const std::string&) { return {}; }
+// ── Download ──────────────────────────────────────────────────────────────────
 
 DownloadOutcome YouTube::download_both(const std::string& video_id,
-                                        const std::string& out_dir,
-                                        const std::string& /* cookie_args */) {
+                                        const std::string& out_dir) {
     DownloadOutcome res;
     try {
         auto info = ytfast::yt_get_formats(video_id);
@@ -240,187 +302,5 @@ DownloadOutcome YouTube::download_both(const std::string& video_id,
     }
     return res;
 }
-
-// ═════════════════════════════════════════════════════════════════════════════
-// BACKEND: yt-dlp
-// ═════════════════════════════════════════════════════════════════════════════
-#else
-
-// URL-encode a string for use in YouTube search URLs (yt-dlp with sp param).
-static std::string url_encode_query(const std::string& s) {
-    std::string out;
-    for (unsigned char c : s) {
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
-            out += static_cast<char>(c);
-        else {
-            char hex[4];
-            snprintf(hex, sizeof(hex), "%%%02X", c);
-            out += hex;
-        }
-    }
-    return out;
-}
-
-std::vector<Video> YouTube::search(const std::string& query, int max_results,
-                                    const std::string& cookie_args,
-                                    const std::string& sort_by,
-                                    const std::string& /* filter_type */,
-                                    const std::string& filter_dur) {
-    std::vector<Video> videos;
-    Log::write("Searching: '%s' (max %d, sort=%s)%s", query.c_str(), max_results,
-               sort_by.empty() ? "relevance" : sort_by.c_str(),
-               cookie_args.empty() ? "" : " [auth]");
-
-    std::string max_str = std::to_string(max_results);
-    std::vector<std::string> args;
-    if (!cookie_args.empty()) {
-        std::istringstream iss(cookie_args);
-        std::string tok;
-        while (iss >> tok) args.push_back(tok);
-    }
-
-    // YouTube search URL sp params for sort order (base64-encoded protobuf).
-    // When a sort is requested, use a full YouTube results URL so the YouTube
-    // API returns results in the requested order.
-    const char* sp = nullptr;
-    if      (sort_by == "date")       sp = "CAI=";
-    else if (sort_by == "view_count") sp = "CAM=";
-    else if (sort_by == "rating")     sp = "CAE=";
-
-    if (sp) {
-        std::string url = "https://www.youtube.com/results?search_query="
-                        + url_encode_query(query) + "&sp=" + url_encode_query(sp);
-        args.push_back(url);
-        args.push_back("--flat-playlist");
-        args.push_back("-j");
-        args.push_back("--max-downloads"); args.push_back(max_str);
-        args.push_back("--no-warnings");
-        args.push_back("--ignore-errors");
-    } else {
-        args.push_back("\"ytsearch" + max_str + ":" + query + "\"");
-        args.push_back("--flat-playlist");
-        args.push_back("-j");
-        args.push_back("--no-warnings");
-        args.push_back("--ignore-errors");
-    }
-
-    std::string output = exec_ytdlp(args);
-    if (output.empty()) { Log::write("yt-dlp returned empty output"); return videos; }
-
-    std::istringstream stream(output);
-    std::string line;
-    while (std::getline(stream, line)) {
-        if (line.empty()) continue;
-        try {
-            auto j = json::parse(line);
-            auto safe_str = [&](const char* key, const std::string& fallback = "") -> std::string {
-                if (j.contains(key) && j[key].is_string()) return sanitize_utf8(j[key].get<std::string>());
-                return fallback;
-            };
-            Video v;
-            v.id            = safe_str("id");
-            v.title         = safe_str("title", "Unknown");
-            v.channel       = safe_str("channel");
-            if (v.channel.empty()) v.channel = safe_str("uploader", "Unknown");
-            v.channel_id    = safe_str("channel_id");
-            v.thumbnail_url = safe_str("thumbnail");
-            v.description   = safe_str("description");
-            if (j.contains("duration") && j["duration"].is_number())
-                v.duration_seconds = j["duration"].get<int>();
-            v.duration = format_duration(v.duration_seconds);
-            v.url = safe_str("url", "https://www.youtube.com/watch?v=" + v.id);
-            if (j.contains("is_live") && j["is_live"].is_boolean())
-                v.is_live = j["is_live"].get<bool>();
-            if (j.contains("view_count") && j["view_count"].is_number()) {
-                auto raw = j["view_count"].get<long long>();
-                v.view_count     = format_views(raw);
-                v.view_count_raw = static_cast<int64_t>(raw);
-            } else v.view_count = "N/A";
-            std::string raw_date = safe_str("upload_date");
-            if (raw_date.size() == 8)
-                v.upload_date = raw_date.substr(0,4)+"-"+raw_date.substr(4,2)+"-"+raw_date.substr(6,2);
-            else if (!raw_date.empty()) v.upload_date = raw_date;
-            if (!v.id.empty()) {
-                Log::write("  [%s] %s (%s)", v.id.c_str(), v.title.c_str(), v.duration.c_str());
-                videos.push_back(std::move(v));
-            }
-        } catch (const std::exception& e) {
-            Log::write("JSON error: %s", e.what());
-        }
-    }
-
-    // Client-side duration filter (short < 4 min, long > 20 min).
-    if (filter_dur == "short") {
-        videos.erase(std::remove_if(videos.begin(), videos.end(),
-            [](const Video& v) { return v.duration_seconds <= 0 || v.duration_seconds >= 240; }),
-            videos.end());
-    } else if (filter_dur == "long") {
-        videos.erase(std::remove_if(videos.begin(), videos.end(),
-            [](const Video& v) { return v.duration_seconds <= 1200; }),
-            videos.end());
-    }
-
-    Log::write("Search returned %zu results", videos.size());
-    return videos;
-}
-
-std::string YouTube::get_stream_url(const std::string& video_id, bool audio_only) {
-    std::vector<std::string> args = {
-        "https://www.youtube.com/watch?v=" + video_id,
-        "-g", "--no-warnings"
-    };
-    if (audio_only) args.push_back("-f bestaudio");
-    return exec_ytdlp(args);
-}
-
-std::optional<Video> YouTube::get_video_info(const std::string& /* video_id */) {
-    return std::nullopt;
-}
-
-Video YouTube::parse_video_json(const std::string&) { return {}; }
-
-std::string YouTube::exec_ytdlp(const std::vector<std::string>& args) {
-    std::string cmd = "yt-dlp";
-    for (const auto& arg : args) cmd += " " + arg;
-    cmd += " 2>/dev/null";
-    Log::write("exec: %s", cmd.c_str());
-    std::string result;
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) return result;
-    char buffer[4096];
-    while (fgets(buffer, sizeof(buffer), pipe)) result += buffer;
-    pclose(pipe);
-    return result;
-}
-
-DownloadOutcome YouTube::download_both(const std::string& video_id,
-                                        const std::string& out_dir,
-                                        const std::string& cookie_args) {
-    DownloadOutcome res;
-    std::string url = "https://www.youtube.com/watch?v=" + video_id;
-    // yt-dlp names the output file itself from the video's real title, which
-    // we don't know ahead of time here — the caller only needs to know
-    // whether it worked, not the exact resulting path.
-    std::string tmpl = out_dir + "/%(title)s [%(id)s].%(ext)s";
-
-    auto run = [&](const std::vector<std::string>& extra_args) -> bool {
-        std::string cmd = "yt-dlp";
-        if (!cookie_args.empty()) cmd += " " + cookie_args;
-        for (auto& a : extra_args) cmd += " '" + a + "'";
-        cmd += " -o '" + tmpl + "' '" + url + "' >/dev/null 2>&1";
-        Log::write("exec: %s", cmd.c_str());
-        return system(cmd.c_str()) == 0;
-    };
-
-    bool ok_mp4 = run({});
-    bool ok_mp3 = run({"-x", "--audio-format", "mp3"});
-    res.ok = ok_mp4 || ok_mp3;
-    if (!res.ok) res.error = "yt-dlp failed for both video and audio";
-    else if (!ok_mp4) res.error = "video download failed (audio/mp3 succeeded)";
-    else if (!ok_mp3) res.error = "audio/mp3 download failed (video succeeded)";
-    return res;
-}
-
-#endif  // USE_YTCUIDL
 
 } // namespace ytui

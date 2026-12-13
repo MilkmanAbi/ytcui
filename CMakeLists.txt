@@ -158,6 +158,22 @@ add_core_test(tests/test_watchstate.cpp)
 add_core_test(tests/test_share.cpp)
 add_core_test(tests/test_queue.cpp)
 
+add_executable(test_search tests/test_search.cpp src/youtube.cpp ${CORE_SRCS} ${QRCODEGEN_SRCS})
+target_include_directories(test_search PRIVATE ${CORE_TEST_INCLUDE_DIRS})
+target_compile_definitions(test_search PRIVATE YTUI_VERSION="${YTCUI_VERSION_STR}" YTCUI_VERSION="${YTCUI_VERSION_STR}")
+target_link_libraries(test_search PRIVATE ${CORE_TEST_LIBS})
+target_compile_options(test_search PRIVATE ${CORE_TEST_FLAGS})
+add_test(NAME test_search COMMAND test_search)
+
+# The app compiles ytcui-dl from both of these directories, so they have to match.
+file(GLOB YTCUI_DL_HEADERS RELATIVE ${CMAKE_SOURCE_DIR}/third_party/ytcui-dl/include
+     ${CMAKE_SOURCE_DIR}/third_party/ytcui-dl/include/*.h)
+foreach(header ${YTCUI_DL_HEADERS})
+    add_test(NAME same_${header} COMMAND ${CMAKE_COMMAND} -E compare_files
+        ${CMAKE_SOURCE_DIR}/third_party/ytcui-dl/include/${header}
+        ${CMAKE_SOURCE_DIR}/include/ytcui-dl/${header})
+endforeach()
+
 # ── test_player_we: proves ytcui-we backend reaches real resolver ─────────────
 add_executable(test_player_we
     tests/test_player_we.cpp

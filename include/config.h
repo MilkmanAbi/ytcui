@@ -11,7 +11,8 @@ namespace ytui {
 struct Config {
     std::string ytdlp_path  = "yt-dlp";
     std::string mpv_path    = "mpv";
-    int  max_results        = 15;
+    int  max_results        = 15;      // per search, 1-200
+    void set_max_results(int n) { max_results = n < 1 ? 15 : n > 200 ? 200 : n; }
     bool prefer_audio       = false;
     bool no_hardware_accel  = false;   // seed from installer; --no-ha overrides
     bool grayscale          = false;   // legacy

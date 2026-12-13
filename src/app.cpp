@@ -566,6 +566,11 @@ int App::run() {
         state_.streamlined_loop     = config_.streamlined_loop;
         state_.show_status_bar      = config_.show_status_bar;
         state_.show_hints           = config_.show_hints;
+        state_.sort_active = state_.length_active = 0;
+        for (int i = 0; i < kSortRows; i++) {
+            if (config_.sort_by    == kSortOptions[i].key)   state_.sort_active   = i;
+            if (config_.filter_dur == kLengthOptions[i].key) state_.length_active = i;
+        }
         if (state_.show_settings) {
             state_.settings_theme_names.assign(kThemeNames, kThemeNames + kThemeCount);
             state_.settings_accel_labels.clear();
@@ -1029,8 +1034,11 @@ void App::do_search() {
         if (p.kind == ytcui::url::Kind::Video && !p.video_id.empty()) {
             Video v;
             v.id            = p.video_id;
-            v.title         = "(direct link) " + p.video_id;
+            v.title         = p.video_id;
             v.thumbnail_url = "https://i.ytimg.com/vi/" + p.video_id + "/mqdefault.jpg";
+            state_.status_message = "Looking up link... (>_<)";
+            tui_.render(state_, &library_);
+            if (auto info = youtube_.get_video_info(p.video_id)) v = *info;
             state_.results = { v };
             state_.selected_result = 0;
             state_.results_scroll  = 0;
@@ -1052,12 +1060,21 @@ void App::do_search() {
     state_.selected_action = 0;
     tui_.render(state_, &library_);
 
-    std::string cookies = Auth::ytdlp_cookie_args();
-    auto results = youtube_.search(state_.search_query, config_.max_results, cookies,
-                                   config_.sort_by, config_.filter_type, config_.filter_dur);
+    SearchRequest request;
+    request.query        = state_.search_query;
+    request.count        = config_.max_results;
+    request.sort_by      = config_.sort_by;
+    request.filter_dur   = config_.filter_dur;
+    request.backend      = config_.backend;
+    request.failover     = config_.backend_auto_failover;
+    request.ytdlp_path   = config_.ytdlp_path;
+    request.cookies_file = config_.cookies_file;
+    request.browser      = Auth::get_configured_browser();
+    auto results = youtube_.search(request);
 
     if (results.empty()) {
-        state_.status_message = "No results found (T_T)";
+        state_.status_message = youtube_.error().empty() ? "No results found (T_T)"
+                                                         : "Search failed: " + youtube_.error();
     } else {
         state_.results = std::move(results);
         state_.status_message = std::to_string(state_.results.size()) + " results";
@@ -1085,26 +1102,16 @@ void App::show_browser_picker() {
 }
 
 void App::apply_sort_filter() {
-    const char* sort_keys[] = {"relevance", "date", "view_count", "rating"};
-    const char* filter_keys[] = {"", "video", "channel", "playlist", "short", "long"};
-
-    if (state_.sort_col == 0 && state_.sort_row < 4)
-        config_.sort_by = sort_keys[state_.sort_row];
-    if (state_.sort_col == 1 && state_.sort_row < 6) {
-        if (state_.sort_row <= 3)
-            config_.filter_type = filter_keys[state_.sort_row];
-        else
-            config_.filter_dur = filter_keys[state_.sort_row];
-    }
+    if (state_.sort_row < 0 || state_.sort_row >= kSortRows) return;
+    if (state_.sort_col == 0) config_.sort_by    = kSortOptions[state_.sort_row].key;
+    else                      config_.filter_dur = kLengthOptions[state_.sort_row].key;
     config_.save();
-    Log::write("Sort: %s, Filter type: %s, dur: %s",
-        config_.sort_by.c_str(), config_.filter_type.c_str(), config_.filter_dur.c_str());
+    Log::write("Sort: %s, length: %s", config_.sort_by.c_str(), config_.filter_dur.c_str());
 }
 
 void App::do_save(int choice) {
     if (state_.results.empty()) return;
     const auto& v = state_.results[state_.selected_result];
-    std::string cookies = Auth::ytdlp_cookie_args();
 
     if (!library_.is_bookmarked(v.id))
         library_.toggle_bookmark(v.id, v.title, v.channel, v.channel_id);
@@ -1134,12 +1141,10 @@ void App::do_save(int choice) {
             if (ec) _exit(1);
             const char* self = !exe.empty() ? exe.c_str() : "ytcui";
             if (!exe.empty()) {
-                execl(self, self, "--internal-download", v.id.c_str(), dir.c_str(),
-                      cookies.c_str(), nullptr);
+                execl(self, self, "--internal-download", v.id.c_str(), dir.c_str(), nullptr);
             }
             // Fall back to a $PATH lookup if we couldn't resolve our own path.
-            execlp("ytcui", "ytcui", "--internal-download", v.id.c_str(), dir.c_str(),
-                   cookies.c_str(), nullptr);
+            execlp("ytcui", "ytcui", "--internal-download", v.id.c_str(), dir.c_str(), nullptr);
             _exit(127);
         }
         // Track the PID so the render loop can notify on completion.

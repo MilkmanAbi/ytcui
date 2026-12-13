@@ -33,6 +33,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <openssl/evp.h>
@@ -138,13 +139,26 @@ static constexpr size_t PLAYER_CHAIN_N =
     sizeof(PLAYER_CHAIN) / sizeof(PLAYER_CHAIN[0]);
 
 static const char* INNERTUBE_BASE = "https://www.youtube.com/youtubei/v1/";
-static const char* SEARCH_PARAMS  = "EgIQAfABAQ==";  // videos only
+
+// Search filters, as the base64 protobuf the `params` field expects. All of
+// them are videos-only. These are the ones the server really applies; it
+// accepts the old upload-date and rating sorts but returns relevance order.
+enum class SearchFilter { None, Short, Long };   // <4 min, >20 min
+inline const char* search_params(bool by_views, SearchFilter f) {
+    if (by_views) return f == SearchFilter::Short ? "CAMSBBABGAHwAQE="
+                       : f == SearchFilter::Long  ? "CAMSBBABGALwAQE="
+                       :                            "CAMSAhAB8AEB";
+    return f == SearchFilter::Short ? "EgQQARgB8AEB"
+         : f == SearchFilter::Long  ? "EgQQARgC8AEB"
+         :                            "EgIQAfABAQ==";
+}
 
 // Field masks. Nested paths are silently ignored by the server on the search
 // endpoint (it returns an empty body), so search asks for whole `contents`.
 static const char* PLAYER_MASK =
     "streamingData,videoDetails,playabilityStatus,responseContext.visitorData";
-static const char* SEARCH_MASK = "contents,responseContext.visitorData";
+static const char* SEARCH_MASK =
+    "contents,continuationContents,responseContext.visitorData";
 
 static const int URL_CACHE_TTL_S = 5 * 3600;
 static const int VISITOR_TTL_S   = 12 * 3600;
@@ -225,6 +239,17 @@ inline std::string text_of(yj::Val node) {
     return out;
 }
 
+// The channel a byline links to.
+inline std::string channel_of(yj::Val node) {
+    std::string out;
+    yj::each_elem(yj::get(node, "runs"), [&](yj::Val r) {
+        yj::Val id = yj::path(r, "navigationEndpoint", "browseEndpoint", "browseId");
+        if (id.is_str()) out = yj::unescape(id.raw());
+        return out.empty();
+    });
+    return out;
+}
+
 inline std::string gen_cpn() {
     static const char* alpha =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
@@ -270,6 +295,21 @@ private:
     struct Entry { VideoInfo info; int64_t t; };
     std::mutex mu_;
     std::unordered_map<std::string, Entry> cache_;
+};
+
+// ---------------------------------------------------------------------------
+// Where a search has got to. One response holds about 20 videos, so anything
+// longer has to follow continuation tokens. Keep the cursor to ask for more.
+// ---------------------------------------------------------------------------
+struct SearchCursor {
+    std::string query;
+    std::string params = search_params(false, SearchFilter::None);
+    std::string token;                        // next page, empty before page one
+    std::unordered_set<std::string> seen;     // pages overlap
+    std::deque<SearchResult> spare;           // fetched but not handed out yet
+    bool        started = false;
+    bool        done = false;                 // no more pages
+    std::string error;                        // why the last call fell short
 };
 
 // ---------------------------------------------------------------------------
@@ -456,32 +496,69 @@ public:
     std::vector<SearchResult> search(const std::string& query,
                                      int max_results = 15,
                                      bool prefetch_top = true) {
-        ensure_visitor_data();
-
-        std::string body = "{\"context\":";
-        append_context(body, ANDROID_CLIENT, get_vd());
-        body += ",\"query\":\"";
-        json_escape_to(query, body);
-        body += "\",\"params\":\"";
-        body += SEARCH_PARAMS;
-        body += "\"}";
-
-        std::vector<SearchResult> out;
-        HttpClient::Response r;
-        try {
-            auto hdrs = headers_for(ANDROID_CLIENT, SEARCH_MASK);
-            auto extra = auth_headers();
-            hdrs.insert(hdrs.end(), extra.begin(), extra.end());
-            r = get_thread_http().post(
-                std::string(INNERTUBE_BASE) + "search?prettyPrint=false", body, hdrs);
-        } catch (...) { return out; }
-        if (r.status != 200) return out;
-
-        out.reserve(max_results > 0 ? max_results : 20);
-        parse_search_into(r.body, max_results, out);
-
+        SearchCursor c;
+        c.query = query;
+        auto out = search_more(c, max_results);
         if (prefetch_top && !out.empty()) prefetch(out[0].id);
         return out;
+    }
+
+    // Up to `count` results the cursor has not returned yet, fetching as many
+    // pages as that takes. count <= 0 means whatever one page holds. If a page
+    // fails, the results already in hand are returned and c.error says why;
+    // calling again retries from the same place.
+    std::vector<SearchResult> search_more(SearchCursor& c, int count) {
+        static constexpr int kBudgetS = 20;   // callers block on this
+        const auto start = std::chrono::steady_clock::now();
+        c.error.clear();
+        while (!c.done && (count > 0 ? (int)c.spare.size() < count : c.spare.empty())) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::seconds(kBudgetS)) {
+                c.error = "search timed out";
+                break;
+            }
+            if (!fetch_search_page(c)) break;
+        }
+        std::vector<SearchResult> out;
+        const size_t n = count > 0 ? std::min(c.spare.size(), (size_t)count) : c.spare.size();
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            out.push_back(std::move(c.spare.front()));
+            c.spare.pop_front();
+        }
+        return out;
+    }
+
+    // Feed one response body to the cursor. Static so it can be tested without
+    // a socket. Returns false if the body is not a search response.
+    static bool absorb_search_page(SearchCursor& c, std::string_view body) {
+        yj::Val root = yj::parse(body);
+        yj::Val first = yj::path(root, "contents", "sectionListRenderer");
+        yj::Val next  = yj::path(root, "continuationContents", "sectionListContinuation");
+        if (!first.is_obj() && !next.is_obj()) return false;
+
+        std::vector<SearchResult> page;
+        parse_search_into(body, 0, page);
+        size_t added = 0;
+        for (auto& r : page) {
+            if (!c.seen.insert(r.id).second) continue;
+            c.spare.push_back(std::move(r));
+            ++added;
+        }
+
+        // reloadContinuationData sits beside this and restarts the search, so
+        // the key matters.
+        std::string token;
+        yj::each_elem(yj::get(first.is_obj() ? first : next, "continuations"), [&](yj::Val v) {
+            yj::Val t = yj::path(v, "nextContinuationData", "continuation");
+            if (!t.is_str()) return true;
+            token = yj::unescape(t.raw());
+            return false;
+        });
+        // A page with nothing new would otherwise loop until the time budget.
+        c.done = token.empty() || token == c.token || added == 0;
+        c.token = std::move(token);
+        c.started = true;
+        return true;
     }
 
     // Split out so it can be tested against a fixture without a socket.
@@ -501,9 +578,12 @@ public:
             yj::each_member(vr, [&](std::string_view k, yj::Val v) {
                 if      (yj::keyis(k, "videoId"))            s.id = yj::unescape(v.raw());
                 else if (yj::keyis(k, "title"))              s.title = text_of(v);
-                else if (yj::keyis(k, "longBylineText"))     s.channel = text_of(v);
-                else if (yj::keyis(k, "shortBylineText"))  { if (s.channel.empty()) s.channel = text_of(v); }
-                else if (yj::keyis(k, "ownerText"))        { if (s.channel.empty()) s.channel = text_of(v); }
+                else if (yj::keyis(k, "longBylineText"))   { s.channel = text_of(v); s.channel_id = channel_of(v); }
+                else if (yj::keyis(k, "shortBylineText") ||
+                         yj::keyis(k, "ownerText")) {
+                    if (s.channel.empty())    s.channel    = text_of(v);
+                    if (s.channel_id.empty()) s.channel_id = channel_of(v);
+                }
                 else if (yj::keyis(k, "lengthText"))        s.duration_str = text_of(v);
                 else if (yj::keyis(k, "publishedTimeText"))  s.upload_date = text_of(v);
                 else if (yj::keyis(k, "viewCountText"))      s.view_count_str = text_of(v);
@@ -865,6 +945,37 @@ public:
     }
 
 private:
+    bool fetch_search_page(SearchCursor& c) {
+        ensure_visitor_data();
+        std::string body = "{\"context\":";
+        append_context(body, ANDROID_CLIENT, get_vd());
+        if (c.started) {
+            body += ",\"continuation\":\"";
+            json_escape_to(c.token, body);
+        } else {
+            body += ",\"query\":\"";
+            json_escape_to(c.query, body);
+            body += "\",\"params\":\"";
+            json_escape_to(c.params, body);
+        }
+        body += "\"}";
+        try {
+            auto hdrs = headers_for(ANDROID_CLIENT, SEARCH_MASK);
+            auto extra = auth_headers();
+            hdrs.insert(hdrs.end(), extra.begin(), extra.end());
+            auto r = get_thread_http().post(
+                std::string(INNERTUBE_BASE) + "search?prettyPrint=false", body, hdrs);
+            if (r.status != 200) {
+                c.error = "YouTube returned HTTP " + std::to_string(r.status);
+                return false;
+            }
+            if (absorb_search_page(c, r.body)) return true;
+            c.error = "unexpected search response";
+        } catch (const std::exception& e) { c.error = e.what(); }
+        catch (...) { c.error = "search request failed"; }
+        return false;
+    }
+
     static constexpr size_t kMaxQueued = 8;
 
     // Prefetch worker

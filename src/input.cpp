@@ -23,6 +23,12 @@ static void clamp_scroll(AppState& s) {
     s.results_scroll = std::clamp(s.results_scroll, 0, max_s);
 }
 
+static void open_sort_menu(AppState& s) {
+    s.sort_col = 0;
+    s.sort_row = s.sort_active;
+    s.focus = Panel::SortMenu;
+}
+
 static void utf8_pop_back(std::string& s) {
     if (s.empty()) return;
     size_t i = s.size() - 1;
@@ -318,8 +324,7 @@ bool InputHandler::handle(int ch, AppState& state) {
         // Search / hamburger row (rows 0-2)
         if (my >= 0 && my <= 2) {
             if (mx >= state.term_w - 5) {
-                state.sort_col = 0; state.sort_row = 0;
-                state.focus = Panel::SortMenu;
+                open_sort_menu(state);
             } else {
                 state.focus = Panel::Search;
             }
@@ -355,38 +360,6 @@ bool InputHandler::handle(int ch, AppState& state) {
                 state.focus = Panel::PlaylistList;
             else
                 state.focus = Panel::Tabs;
-            return false;
-        }
-
-        // Sort menu is a floating overlay — handle it BEFORE the content-area
-        // bounds check, because it can render at any terminal row (centered).
-        // The KEY_MOUSE path in handle_sort_menu() is dead: getmouse() was
-        // already consumed above, so this is the only place to handle clicks.
-        if (state.focus == Panel::SortMenu) {
-            int pw   = std::min(56, state.term_w - 4);
-            int ph   = 10;
-            int px   = std::max(0, (state.term_w - pw) / 2);
-            int py   = std::max(0, (state.term_h - ph) / 2);
-            int half = pw / 2;
-            if (ev.y >= py + 2 && ev.y < py + ph - 1) {
-                int row = ev.y - (py + 2);
-                if (ev.x >= px && ev.x < px + half) {
-                    if (row >= 0 && row < 4) {
-                        state.sort_col = 0; state.sort_row = row;
-                        state.status_message = "__SORT_APPLIED__";
-                        state.focus = state.results.empty() ? Panel::Search : Panel::Results;
-                    }
-                } else if (ev.x >= px + half && ev.x < px + pw) {
-                    if (row >= 0 && row < 6) {
-                        state.sort_col = 1; state.sort_row = row;
-                        state.status_message = "__SORT_APPLIED__";
-                        state.focus = state.results.empty() ? Panel::Search : Panel::Results;
-                    }
-                }
-            } else {
-                // Click outside the sort menu — dismiss with no change.
-                state.focus = state.results.empty() ? Panel::Search : Panel::Results;
-            }
             return false;
         }
 
@@ -801,7 +774,7 @@ void InputHandler::handle_results_input(int ch, AppState& state) {
     }
     if (ch == k.top)    { state.selected_result = 0; state.results_scroll = 0; return; }
     if (ch == k.bottom) { state.selected_result = total - 1; clamp_scroll(state); return; }
-    if (ch == k.sort)   { state.sort_col = 0; state.sort_row = 0; state.focus = Panel::SortMenu; return; }
+    if (ch == k.sort)   { open_sort_menu(state); return; }
 
     switch (ch) {
         case '\n': case KEY_ENTER: case 'l': case KEY_RIGHT:
@@ -849,12 +822,11 @@ void InputHandler::handle_browser_pick(int ch, AppState& state) {
 // ─── Sort menu ────────────────────────────────────────────────────────────────
 
 void InputHandler::handle_sort_menu(int ch, AppState& state) {
-    int max_rows = (state.sort_col == 0) ? 4 : 6;
     switch (ch) {
-        case 'j': case KEY_DOWN:  if (state.sort_row < max_rows - 1) state.sort_row++; break;
+        case 'j': case KEY_DOWN:  if (state.sort_row < kSortRows - 1) state.sort_row++; break;
         case 'k': case KEY_UP:    if (state.sort_row > 0) state.sort_row--;             break;
-        case 'h': case KEY_LEFT:  state.sort_col = 0; state.sort_row = std::min(state.sort_row, 3); break;
-        case 'l': case KEY_RIGHT: state.sort_col = 1; state.sort_row = std::min(state.sort_row, 5); break;
+        case 'h': case KEY_LEFT:  state.sort_col = 0; state.sort_row = state.sort_active;   break;
+        case 'l': case KEY_RIGHT: state.sort_col = 1; state.sort_row = state.length_active; break;
         case '\n': case KEY_ENTER:
             state.status_message = "__SORT_APPLIED__";
             state.focus = state.results.empty() ? Panel::Search : Panel::Results;
@@ -867,27 +839,20 @@ void InputHandler::handle_sort_menu(int ch, AppState& state) {
             if (getmouse(&ev) != OK) break;
             if (!(ev.bstate & (BUTTON1_PRESSED | BUTTON1_CLICKED))) break;
             int pw   = std::min(56, state.term_w - 4);
-            int ph   = 10;
+            int ph   = kSortMenuHeight;
             int px   = std::max(0, (state.term_w - pw) / 2);
             int py   = std::max(0, (state.term_h - ph) / 2);
-            int half = pw / 2;
-            if (ev.y < py + 2 || ev.y > py + ph - 2) break;
-            int row = ev.y - (py + 2);
-            if (ev.x >= px && ev.x < px + half) {
-                // Sort column (4 items)
-                if (row >= 0 && row < 4) {
-                    state.sort_col = 0; state.sort_row = row;
-                    state.status_message = "__SORT_APPLIED__";
-                    state.focus = state.results.empty() ? Panel::Search : Panel::Results;
-                }
-            } else if (ev.x >= px + half && ev.x < px + pw) {
-                // Filter column (6 items)
-                if (row >= 0 && row < 6) {
-                    state.sort_col = 1; state.sort_row = row;
-                    state.status_message = "__SORT_APPLIED__";
-                    state.focus = state.results.empty() ? Panel::Search : Panel::Results;
-                }
+            if (ev.x < px || ev.x >= px + pw || ev.y < py || ev.y >= py + ph) {
+                // Click outside the menu: dismiss with no change.
+                state.focus = state.results.empty() ? Panel::Search : Panel::Results;
+                break;
             }
+            int row = ev.y - (py + 2);
+            if (row < 0 || row >= kSortRows) break;
+            state.sort_col = ev.x < px + pw / 2 ? 0 : 1;
+            state.sort_row = row;
+            state.status_message = "__SORT_APPLIED__";
+            state.focus = state.results.empty() ? Panel::Search : Panel::Results;
             break;
         }
     }

@@ -452,7 +452,13 @@ static int run_injectconfig(const std::vector<std::string>& pairs, const Ansi& C
         std::string val = pair.substr(eq + 1);
 
         if (key == "max_results") {
-            cfg.max_results = atoi(val.c_str());
+            int n = atoi(val.c_str());
+            if (n < 1 || n > 200) {
+                fprintf(stderr, "  %sError%s: max_results must be 1-200, got '%s'\n",
+                        C.RED, C.RESET, val.c_str());
+                continue;
+            }
+            cfg.set_max_results(n);
             printf("  %sset%s max_results = %d\n", C.GREEN, C.RESET, cfg.max_results);
             any_set = true;
         } else if (key == "theme") {
@@ -643,14 +649,13 @@ int main(int argc, char* argv[]) {
     // freed" abort fixed in 3.1.1. Exec instead of fork+call gets a clean,
     // single-threaded process for the download, no different from how the
     // OIS flags above already re-launch via exec.
-    // Usage: ytcui --internal-download <video_id> <out_dir> [cookie_args]
+    // Usage: ytcui --internal-download <video_id> <out_dir>
     if (argc >= 4 && strcmp(argv[1], "--internal-download") == 0) {
         std::string video_id = argv[2];
         std::string out_dir  = argv[3];
-        std::string cookies  = argc >= 5 ? argv[4] : "";
         ytui::Config download_config; download_config.load();
         ytui::YouTube::configure_cookies(download_config.cookies_file);
-        auto res = ytui::YouTube::download_both(video_id, out_dir, cookies);
+        auto res = ytui::YouTube::download_both(video_id, out_dir);
         ytui::YouTube::shutdown();
         return res.ok ? 0 : 1;
     }

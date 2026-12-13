@@ -79,12 +79,6 @@ public:
     // Configuring a browser does not verify a signed-in YouTube session.
     static bool is_logged_in() { return false; }
 
-    static std::string ytdlp_cookie_args() {
-        std::string b = get_configured_browser();
-        if (b.empty()) return "";
-        return "--cookies-from-browser " + b;
-    }
-
 private:
     static std::string config_path() {
         const char* xdg = getenv("XDG_CONFIG_HOME");

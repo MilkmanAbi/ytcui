@@ -107,6 +107,17 @@ enum class Action {
 
 struct ActionItem { Action action; std::string label; };
 
+// The sort menu: two columns of kSortRows. `key` is what config.json stores.
+struct MenuOption { const char* label; const char* key; };
+constexpr int kSortRows = 3;
+constexpr int kSortMenuHeight = kSortRows + 3;
+static const MenuOption kSortOptions[kSortRows] = {
+    {"Relevance", "relevance"}, {"Upload date", "date"}, {"View count", "view_count"},
+};
+static const MenuOption kLengthOptions[kSortRows] = {
+    {"Any length", ""}, {"Under 4 min", "short"}, {"Over 20 min", "long"},
+};
+
 struct AppState {
     std::string search_query;
 
@@ -174,6 +185,8 @@ struct AppState {
 
     int sort_col = 0;
     int sort_row = 0;
+    int sort_active   = 0;   // rows currently in effect, marked in the menu
+    int length_active = 0;
 
     int save_prompt_idx = 0;
 

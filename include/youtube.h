@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.h"
+#include <memory>
 #include <string>
 #include <vector>
 #include <optional>
@@ -11,8 +12,22 @@ namespace ytui {
 struct DownloadOutcome {
     bool        ok = false;         // true if at least one file was produced
     std::string mp4_path;           // set iff the MP4 was produced
-    std::string mp3_path;           // set iff the MP3 was produced (ytcui-dl backend only)
+    std::string mp3_path;           // set iff the MP3 was produced
     std::string error;
+};
+
+struct SearchRequest {
+    std::string query;
+    int         count = 15;
+    std::string sort_by;        // "" / "relevance", "date", "view_count"
+    std::string filter_dur;     // "" (any), "short" (<4 min), "long" (>20 min)
+
+    // yt-dlp searches with yt-dlp; the other two use the built-in client.
+    BackendKind backend = BackendKind::YtcuiDl;
+    bool        failover = true;        // use the built-in client if yt-dlp fails
+    std::string ytdlp_path = "yt-dlp";
+    std::string browser;                // for --cookies-from-browser
+    std::string cookies_file;
 };
 
 class YouTube {
@@ -20,53 +35,42 @@ public:
     YouTube();
     ~YouTube();
 
-    // Search YouTube, returns list of video results.
-    // sort_by: "relevance" (default), "date", "view_count", "rating"
-    // filter_type: "" (all), "video", "channel", "playlist"
-    // filter_dur: "" (any), "short" (<4 min), "long" (>20 min)
-    std::vector<Video> search(const std::string& query, int max_results = 15,
-                               const std::string& cookie_args = "",
-                               const std::string& sort_by = "",
-                               const std::string& filter_type = "",
-                               const std::string& filter_dur = "");
+    // Run a search. Blocks on the network. Fewer results than asked for means
+    // YouTube had no more, or error() says what went wrong.
+    std::vector<Video> search(const SearchRequest& request);
 
-    // Get the direct stream URL for a video
-    std::string get_stream_url(const std::string& video_id, bool audio_only = false);
+    // The next `count` results of the last search, never repeating one.
+    std::vector<Video> search_more(int count);
+    bool has_more() const;
+    const std::string& error() const { return error_; }
 
-    // Get video info (single video details)
+    // Metadata for one video, for links that skip the search.
     std::optional<Video> get_video_info(const std::string& video_id);
 
-    // Check if yt-dlp is available
     static bool is_available();
 
     // Stop any background work (prefetch worker) before process teardown.
-    // Safe to call on either backend; a no-op for the yt-dlp backend.
     static void shutdown();
     static bool configure_cookies(const std::string& path);
 
     // Download both an MP4 (best available video+audio, muxed) and an MP3
     // (audio only) for a video into out_dir. BLOCKING — this does real
-    // network I/O and, on the ytcui-dl backend, shells out to ffmpeg to mux/
-    // transcode; call it from a separate process (see main.cpp's
-    // --internal-download), never from the UI thread. cookie_args is only
-    // consulted by the yt-dlp backend (matches search()'s existing contract:
-    // the native backend does not yet wire up browser-cookie auth).
+    // network I/O and shells out to ffmpeg to mux/transcode; call it from a
+    // separate process (see main.cpp's --internal-download), never from the
+    // UI thread.
     static DownloadOutcome download_both(const std::string& video_id,
-                                          const std::string& out_dir,
-                                          const std::string& cookie_args = "");
+                                          const std::string& out_dir);
 
 private:
-    // Execute yt-dlp and capture stdout
-    std::string exec_ytdlp(const std::vector<std::string>& args);
+    struct Search;
+    std::unique_ptr<Search> search_;
+    std::string error_;
 
-    // Parse a JSON object into a Video struct
-    Video parse_video_json(const std::string& json_str);
-
-    // Format view count (e.g., 1234567 -> "1.23M")
-    static std::string format_views(long long views);
-
-    // Format duration seconds to "H:MM:SS" or "M:SS"
-    static std::string format_duration(int seconds);
+    std::vector<Video> builtin_page(int count);
+    std::vector<Video> ytdlp_page(int count);
 };
+
+// "3 days ago", "Streamed 2 weeks ago" -> seconds. -1 if it isn't an age.
+long long age_seconds(const std::string& text);
 
 } // namespace ytui

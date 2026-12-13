@@ -91,7 +91,7 @@ void Config::load() {
         auto j = json::parse(f);
 
         if (j.contains("max_results") && j["max_results"].is_number())
-            max_results = j["max_results"].get<int>();
+            set_max_results(j["max_results"].get<int>());
         if (j.contains("grayscale") && j["grayscale"].is_boolean())
             grayscale = j["grayscale"].get<bool>();
         if (j.contains("theme") && j["theme"].is_string())

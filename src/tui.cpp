@@ -1098,46 +1098,30 @@ void TUI::draw_message_bar(const AppState& state) {
 
 // ─── Sort menu popup ──────────────────────────────────────────────────────────
 void TUI::draw_sort_menu(const AppState& state) {
-    int pw = std::min(56, state.term_w - 4), ph = 10;
+    int pw = std::min(56, state.term_w - 4), ph = kSortMenuHeight;
     if (pw < 10 || ph > state.term_h - 2) return;
     int px = std::max(0, (state.term_w - pw) / 2);
     int py = std::max(0, (state.term_h - ph) / 2);
+    int half = pw / 2;
 
     for (int i = 0; i < ph && py + i < state.term_h; i++) mvhline(py + i, px, ' ', pw);
-    draw_box(py, px, ph, pw, Color::BORDER);
 
-    int half = pw / 2;
-    draw_box(py, px, ph, half, state.sort_col == 0 ? Color::ACCENT : Color::BORDER);
-    attron(COLOR_PAIR(Color::ACCENT) | A_BOLD);
-    print_at(py + 1, px + 2, "Sort by");
-    attroff(COLOR_PAIR(Color::ACCENT) | A_BOLD);
-
-    const char* sorts[]   = {"Relevance", "Upload date", "View count", "Rating"};
-    const char* filters[] = {"All", "Videos", "Channels", "Playlists", "Short", "Long"};
-
-    for (int i = 0; i < 4; i++) {
-        bool sel = (state.sort_col == 0 && state.sort_row == i);
-        if (sel) attron(sel_attr());
-        else     attron(COLOR_PAIR(Color::BG));
-        print_at(py + 2 + i, px + 2, "%-*s", half - 4, utf8_truncate(sorts[i], half - 4).c_str());
-        if (sel) attroff(sel_attr());
-        else     attroff(COLOR_PAIR(Color::BG));
-    }
-
-    draw_box(py, px + half, ph, half, state.sort_col == 1 ? Color::ACCENT : Color::BORDER);
-    attron(COLOR_PAIR(Color::ACCENT) | A_BOLD);
-    print_at(py + 1, px + half + 2, "Filter");
-    attroff(COLOR_PAIR(Color::ACCENT) | A_BOLD);
-
-    for (int i = 0; i < 6 && i < ph - 3; i++) {
-        bool sel = (state.sort_col == 1 && state.sort_row == i);
-        if (sel) attron(sel_attr());
-        else     attron(COLOR_PAIR(Color::BG));
-        print_at(py + 2 + i, px + half + 2, "%-*s", half - 4, utf8_truncate(filters[i], half - 4).c_str());
-        if (sel) attroff(sel_attr());
-        else     attroff(COLOR_PAIR(Color::BG));
-    }
-
+    auto column = [&](int col, int x, const char* title, const MenuOption* options, int active) {
+        draw_box(py, x, ph, half, state.sort_col == col ? Color::ACCENT : Color::BORDER);
+        attron(COLOR_PAIR(Color::ACCENT) | A_BOLD);
+        print_at(py + 1, x + 2, "%s", utf8_truncate(title, half - 4).c_str());
+        attroff(COLOR_PAIR(Color::ACCENT) | A_BOLD);
+        for (int i = 0; i < kSortRows; i++) {
+            bool sel = state.sort_col == col && state.sort_row == i;
+            std::string label = std::string(i == active ? "> " : "  ") + options[i].label;
+            auto attr = sel ? sel_attr() : COLOR_PAIR(Color::BG);
+            attron(attr);
+            print_at(py + 2 + i, x + 2, "%-*s", half - 4, utf8_truncate(label, half - 4).c_str());
+            attroff(attr);
+        }
+    };
+    column(0, px, "Sort by", kSortOptions, state.sort_active);
+    column(1, px + half, "Length", kLengthOptions, state.length_active);
 }
 
 // ─── Save prompt popup ────────────────────────────────────────────────────────
