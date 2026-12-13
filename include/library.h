@@ -73,7 +73,7 @@ public:
     }
 
     // ─── Bookmarks ──────────────────────────────────────────────────────────────
-    
+
     bool is_bookmarked(const std::string& id) const {
         return std::any_of(bookmarks_.begin(), bookmarks_.end(),
             [&](const BookmarkEntry& e) { return e.id == id && e.type == "video"; });
@@ -124,7 +124,7 @@ public:
         // Remove if already in history (to move to top)
         history_.erase(std::remove_if(history_.begin(), history_.end(),
             [&](const VideoEntry& e) { return e.id == id; }), history_.end());
-        
+
         VideoEntry v;
         v.id = id;
         v.title = title;
@@ -134,7 +134,7 @@ public:
         v.duration_seconds = duration;
         v.timestamp = (long long)time(nullptr);
         history_.push_back(v);
-        
+
         // Keep last 100
         if (history_.size() > 100) history_.erase(history_.begin());
         save();
@@ -178,12 +178,12 @@ public:
     bool add_to_playlist(const std::string& playlist_id, const VideoEntry& video) {
         Playlist* pl = get_playlist_mut(playlist_id);
         if (!pl) return false;
-        
+
         // Check if already in playlist
         auto it = std::find_if(pl->videos.begin(), pl->videos.end(),
             [&](const VideoEntry& v) { return v.id == video.id; });
         if (it != pl->videos.end()) return false;  // Already exists
-        
+
         VideoEntry v = video;
         v.timestamp = (long long)time(nullptr);
         pl->videos.push_back(v);
@@ -209,11 +209,11 @@ public:
     bool remove_from_playlist(const std::string& playlist_id, const std::string& video_id) {
         Playlist* pl = get_playlist_mut(playlist_id);
         if (!pl) return false;
-        
+
         auto it = std::find_if(pl->videos.begin(), pl->videos.end(),
             [&](const VideoEntry& v) { return v.id == video_id; });
         if (it == pl->videos.end()) return false;
-        
+
         pl->videos.erase(it);
         pl->updated_at = (long long)time(nullptr);
         save();
@@ -226,7 +226,7 @@ public:
         if (from_idx < 0 || from_idx >= (int)pl->videos.size()) return false;
         if (to_idx < 0 || to_idx >= (int)pl->videos.size()) return false;
         if (from_idx == to_idx) return false;
-        
+
         VideoEntry v = pl->videos[from_idx];
         pl->videos.erase(pl->videos.begin() + from_idx);
         pl->videos.insert(pl->videos.begin() + to_idx, v);
@@ -286,7 +286,7 @@ public:
     const std::vector<VideoEntry>& history() const { return history_; }
     const std::vector<BookmarkEntry>& entries() const { return bookmarks_; }
     const std::vector<Playlist>& playlists() const { return playlists_; }
-    
+
     const Playlist* get_playlist(const std::string& id) const {
         auto it = std::find_if(playlists_.begin(), playlists_.end(),
             [&](const Playlist& p) { return p.id == id; });
@@ -346,7 +346,7 @@ private:
         static std::random_device rd;
         static std::mt19937 gen(rd());
         static std::uniform_int_distribution<> dis(0, sizeof(chars) - 2);
-        
+
         std::string id = "pl_";
         for (int i = 0; i < 8; i++) id += chars[dis(gen)];
         return id;
@@ -418,7 +418,7 @@ private:
             pl.created_at = item.value("created_at", 0LL);
             pl.updated_at = item.value("updated_at", 0LL);
             pl.color_tag  = item.value("color_tag", -1);
-            
+
             if (item.contains("videos") && item["videos"].is_array()) {
                 for (const auto& vi : item["videos"]) {
                     VideoEntry v;

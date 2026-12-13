@@ -425,6 +425,10 @@ static void run_diag(const Ansi& C) {
 static int run_injectconfig(const std::vector<std::string>& pairs, const Ansi& C) {
     ytui::Config cfg;
     cfg.load();
+    if (!cfg.load_error.empty()) {
+        fprintf(stderr, "%sError%s: %s\n", C.RED, C.RESET, cfg.load_error.c_str());
+        return 1;
+    }
 
     bool any_set = false;
 

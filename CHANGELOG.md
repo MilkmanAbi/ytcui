@@ -23,8 +23,10 @@ All notable changes to ytcui will be documented in this file.
 - "Add to playlist" adds the video you picked.
 - Esc, Space, `?`, `q` and the other global keys work inside playlists.
 - Long lists scroll, and the last actions are reachable on an 80x24 terminal.
-- A damaged library or config file is copied before it is replaced, and a
-  symlinked config stays a symlink.
+- A mistake in `config.json` is pointed out and the file is left alone, instead
+  of being replaced with the defaults. Comments are allowed, and a symlinked
+  config stays a symlink.
+- A damaged library file is copied before it is replaced.
 - Thumbnails download a few at a time instead of all at once.
 
 ## [4.1.0] - 2026-08-27

@@ -119,7 +119,7 @@ std::vector<Video> YouTube::search(const SearchRequest& request) {
                request.filter_dur.empty() ? "any" : request.filter_dur.c_str(),
                search_->use_ytdlp ? "yt-dlp" : "ytcui-dl");
     auto videos = search_more(request.count);
-    if (!videos.empty()) ytfast::yt_prefetch(videos.front().id);
+    if (!videos.empty() && !search_->use_ytdlp) ytfast::yt_prefetch(videos.front().id);
     return videos;
 }
 

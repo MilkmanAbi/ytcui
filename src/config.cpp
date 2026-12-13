@@ -86,7 +86,7 @@ std::string Config::config_dir() {
 void Config::load() {
     std::string path = config_dir() + "/config.json";
     std::ifstream f(path);
-    if (!f.is_open()) return;
+    if (!f.is_open() || f.peek() == std::ifstream::traits_type::eof()) return;
     try {
         // Comments are allowed, since people edit this by hand.
         auto j = json::parse(f, nullptr, true, true);
@@ -189,12 +189,20 @@ void Config::load() {
             bind("more_results", keys.more_results);
             bind("timer", keys.timer);
         }
-    } catch (...) {
-        load_error = keep_unreadable(path);
+    } catch (const json::parse_error& e) {
+        // "[json.exception.parse_error.101] parse error at line 4, column 1: ..."
+        const std::string what = e.what();
+        const size_t at = what.find("line "), end = what.find_first_of(",:", at);
+        load_error = "config.json has a mistake" +
+            (at == std::string::npos ? std::string() : " near " + what.substr(at, end - at)) +
+            ", settings won't be saved until it is fixed";
+    } catch (const json::exception&) {
+        load_error = "config.json can't be used, settings won't be saved until it is fixed";
     }
 }
 
 void Config::save() {
+    if (!load_error.empty()) return;
     std::string dir  = config_dir();
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);

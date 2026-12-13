@@ -150,7 +150,9 @@ struct Config {
 
     void load();
     void save();
-    std::string load_error;   // set when config.json could not be read
+    // Set when config.json has a mistake in it. save() then does nothing, so
+    // the file is still there to be fixed.
+    std::string load_error;
     static std::string config_dir();
 };
 

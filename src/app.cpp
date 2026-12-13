@@ -15,7 +15,6 @@
 #include <ctime>
 #include <sstream>
 #include <thread>
-#include <utility>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -433,7 +432,7 @@ void App::enter_playlist(const std::string& playlist_id) {
 int App::run() {
     if (!tui_.init()) return 1;
     apply_capability_overrides(/*authoritative=*/true);
-    state_.status_message = rgreet();
+    state_.status_message = config_.load_error.empty() ? rgreet() : config_.load_error;
     watch_state_.load();
 
     state_.loop_enabled = config_.loop_video;
@@ -475,8 +474,8 @@ int App::run() {
         tick_sponsorblock();
         auto save_error = library_.take_save_error();
         if (!save_error.empty()) state_.status_message = "Save failed: " + save_error;
-        for (const auto& damaged : {std::exchange(config_.load_error, {}), library_.take_load_error()})
-            if (!damaged.empty()) state_.status_message = damaged;
+        auto load_error = library_.take_load_error();
+        if (!load_error.empty()) state_.status_message = load_error;
         state_.timer_status = timer_.active() ? timer_.describe() : "";
 
         // Poll background download (non-blocking): notify when it finishes.

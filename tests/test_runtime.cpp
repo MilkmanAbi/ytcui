@@ -83,10 +83,16 @@ int main() {
     linked.max_results = 34; linked.save();
     CHECK(std::filesystem::is_symlink(conf));
     CHECK(slurp(dots).find("\"max_results\": 34") != std::string::npos);
-    spit(dots, "{ \"theme\": \"nord\", }");
+    // One typo must not cost the rest of the file.
+    const std::string typed = "{\n \"theme\": \"nord\",\n}\n";
+    spit(dots, typed);
     ytui::Config typo; typo.load();
-    CHECK(!typo.load_error.empty()); typo.save();
-    CHECK(slurp(conf + ".broken") == "{ \"theme\": \"nord\", }");
+    CHECK(typo.load_error.find("mistake near line 3,") != std::string::npos);
+    typo.max_results = 99; typo.save();
+    CHECK(slurp(dots) == typed);
+    spit(dots, "");
+    ytui::Config blank; blank.load(); blank.save();
+    CHECK(blank.load_error.empty() && nlohmann::json::accept(slurp(dots)));
     std::string bin = dir + "/bin"; std::filesystem::create_directories(bin);
     std::string marker = std::string(directory) + "/injection-marker";
     // A curl that fails for "maxres" urls, stalls for "slow" ones, and otherwise
@@ -121,8 +127,10 @@ int main() {
     std::vector<std::pair<std::string, std::string>> many;
     for (int i = 0; i < 50; ++i) many.push_back({"many" + std::to_string(i), "https://slow.invalid/"});
     Thumbnails::want(many);
-    for (int i = 0; i < 30; ++i) { Thumbnails::pump(); usleep(10000); }
-    CHECK_EQ(count_starts(), 3 + (int)Thumbnails::kMaxDownloads);
+    const int full = 3 + (int)Thumbnails::kMaxDownloads;
+    for (int i = 0; i < 1000 && count_starts() < full; ++i) { Thumbnails::pump(); usleep(10000); }
+    for (int i = 0; i < 20; ++i) { Thumbnails::pump(); usleep(10000); }
+    CHECK_EQ(count_starts(), full);
     CHECK(!Thumbnails::is_cached("many0"));
     Thumbnails::cancel();
     CHECK(Thumbnails::idle());

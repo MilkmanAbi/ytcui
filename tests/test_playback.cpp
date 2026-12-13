@@ -47,15 +47,20 @@ struct AppTestAccess {
     void queue(const Video& v) { app.queue_.add(v); }
 };
 }
-// mpv is exec'd before play() returns but logs its arguments a moment later.
-static std::string mpv_args(const std::string& wait_for) {
-    for (int i = 0; i < 300; ++i) {
+// The arguments of the mpv started by `start`. It logs them a moment after
+// play() returns.
+template <class F>
+static std::string mpv_args(F&& start) {
+    std::filesystem::remove(dir + "/mpv-args");
+    start();
+    for (int i = 0; i < 1000; ++i) {
         auto args = slurp("mpv-args");
-        if (args.find(wait_for) != std::string::npos) return args;
+        if (!args.empty() && args.back() == '\n') return args;
         ::usleep(10000);
     }
-    return slurp("mpv-args");
+    return "";
 }
+static bool has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
 
 int main() {
     char temporary[] = "/tmp/ytcui-playback-XXXXXX";
@@ -96,15 +101,13 @@ int main() {
     CHECK_EQ((int)t.resume("a"), 90);
 
     // Looping repeats what was playing, as it was playing, from the start.
-    t.act(Action::PlayVideo);
-    CHECK(mpv_args("--start=90").find("--start=90") != std::string::npos);
+    CHECK(has(mpv_args([&] { t.act(Action::PlayVideo); }), "--start=90"));
     CHECK(t.s.status_message.find("(from 1:30)") != std::string::npos);
     t.s.selected_result = 2;
-    t.end(true);
+    const std::string again = mpv_args([&] { t.end(true); });
     CHECK_EQ(t.now(), std::string("a"));
     CHECK(t.s.play_mode == PlayMode::Video);
-    ::usleep(100000);
-    CHECK(slurp("mpv-args").find("--start") == std::string::npos);
+    CHECK(has(again, "v=a") && !has(again, "--start"));
     t.s.loop_enabled = false;
 
     // The queue goes first, and carries on after a failed item.
@@ -149,8 +152,7 @@ int main() {
 
     // Volume carries over to the next video.
     t.player.volume_down(50);
-    t.act(Action::PlayAudio);
-    CHECK(mpv_args("--volume=30").find("--volume=30") != std::string::npos);
+    CHECK(has(mpv_args([&] { t.act(Action::PlayAudio); }), "--volume=30"));
 
     t.player.stop();
     YouTube::shutdown();
