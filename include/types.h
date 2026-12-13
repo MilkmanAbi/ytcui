@@ -124,6 +124,7 @@ struct AppState {
     std::vector<Video> results;
     int selected_result = 0;
     int results_scroll  = 0;
+    bool results_from_search = false;   // false for a link or a library list
 
     std::vector<ActionItem> actions;
     int selected_action  = 0;

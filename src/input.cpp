@@ -38,11 +38,23 @@ static void utf8_pop_back(std::string& s) {
 
 // ─── streamlined-mode input ───────────────────────────────────────────────────
 // Returns true when a search should be run (same contract as handle()).
-static bool stream_handle(int ch, AppState& state) {
+static bool stream_handle(int ch, AppState& state, const Config::KeyBindings& k) {
     auto is_enter = [](int c){ return c == '\n' || c == '\r' || c == KEY_ENTER; };
     auto is_back  = [](int c){ return c == KEY_BACKSPACE || c == 127 || c == 8; };
     auto items = stream_menu_items(state);
     int n = (int)items.size();
+
+    // Rebound keys work here too, on top of the fixed ones below.
+    if (state.stream_screen != (int)StreamScreen::Search) {
+        if      (ch == k.scroll_down) ch = KEY_DOWN;
+        else if (ch == k.scroll_up)   ch = KEY_UP;
+        else if (ch == k.pause)       ch = ' ';
+        else if (ch == k.volume_up)   ch = '+';
+        else if (ch == k.volume_down) ch = '-';
+        else if (ch == k.seek_fwd)    ch = '>';
+        else if (ch == k.seek_back)   ch = '<';
+        else if (ch == k.quit)        ch = 'q';
+    }
 
     switch ((StreamScreen)state.stream_screen) {
         case StreamScreen::Menu:
@@ -75,6 +87,7 @@ static bool stream_handle(int ch, AppState& state) {
             else if (ch == 'k' || ch == KEY_UP) state.selected_result = std::max(state.selected_result - 1, 0);
             else if (ch == 'b' || ch == 27) state.stream_screen = (int)StreamScreen::Menu;
             else if (ch == 'q') state.running = false;
+            else if (ch == k.more_results && !state.stream_on_playlists) state.status_message = "__MORE_RESULTS__";
             else if (is_enter(ch) && count > 0) {
                 if (state.stream_on_playlists) state.status_message = "__STREAM_OPEN_PLAYLIST__";
                 else { state.stream_screen = (int)StreamScreen::Actions; state.stream_action_sel = 0; }
@@ -282,7 +295,7 @@ bool InputHandler::handle(int ch, AppState& state) {
     }
 
     // Narrow-terminal streamlined UI has its own, simpler navigation.
-    if (state.ui_mode == 1) return stream_handle(ch, state);
+    if (state.ui_mode == 1) return stream_handle(ch, state, kb());
 
     // ── Mouse ────────────────────────────────────────────────────────────────
     if (ch == KEY_MOUSE) {
@@ -775,6 +788,7 @@ void InputHandler::handle_results_input(int ch, AppState& state) {
     if (ch == k.top)    { state.selected_result = 0; state.results_scroll = 0; return; }
     if (ch == k.bottom) { state.selected_result = total - 1; clamp_scroll(state); return; }
     if (ch == k.sort)   { open_sort_menu(state); return; }
+    if (ch == k.more_results) { state.status_message = "__MORE_RESULTS__"; return; }
 
     switch (ch) {
         case '\n': case KEY_ENTER: case 'l': case KEY_RIGHT:

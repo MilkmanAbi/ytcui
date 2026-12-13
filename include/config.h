@@ -77,6 +77,7 @@ struct Config {
         int bottom     = 'G';
         int sort       = 's';
         int new_playlist = 'n';
+        int more_results = 'm';
         int timer      = 0x14;   // Ctrl-T
     } keys;
 

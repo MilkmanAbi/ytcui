@@ -64,6 +64,7 @@ private:
     void build_actions();
     void build_playlist_actions();
     void do_search();
+    void load_more_results();
     void execute_action(Action action);
     void execute_playlist_action(Action action);
     void open_in_browser(const std::string& url);

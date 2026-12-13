@@ -28,12 +28,15 @@ int main() {
     a.sponsorblock = false; a.resume_playback = false; a.preferred_height = 720;
     a.backend_auto_failover = false; a.loop_video = true; a.streamlined_loop = false;
     a.loop_playlist = false; a.autoplay = "off"; a.sleep_seconds = 34;
-    a.keys.timer = 0x15; a.save();
+    a.keys.timer = 0x15; a.keys.more_results = 'M'; a.set_max_results(50); a.save();
     ytui::Config b; b.load();
     CHECK(b.backend == a.backend && b.cookies_file == a.cookies_file);
     CHECK(!b.sponsorblock && !b.resume_playback && b.preferred_height == 720);
     CHECK(!b.backend_auto_failover && b.loop_video && !b.streamlined_loop);
     CHECK(!b.loop_playlist && b.autoplay == "off" && b.sleep_seconds == 34 && b.keys.timer == 0x15);
+    CHECK(b.keys.more_results == 'M' && b.max_results == 50);
+    for (int bad : {0, -5}) { b.set_max_results(bad); CHECK(b.max_results == 15); }
+    b.set_max_results(100000); CHECK(b.max_results == 200);
     ytui::Library library; library.load(); library.toggle_bookmark("old", "keep", "fixture", "fixture");
     const std::string path = ytui::Library::data_dir() + "/library.json";
     std::ifstream before_file(path); std::string before((std::istreambuf_iterator<char>(before_file)), {});

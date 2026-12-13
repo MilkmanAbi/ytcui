@@ -1846,6 +1846,7 @@ void TUI::draw_shortcuts(const AppState& state) {
         // actions
         {"r",         "resolution selector"},
         {"s",         "sort menu"},
+        {"m",         "load more results"},
         {"n",         "new playlist (in playlist view)"},
         {"c",         "cycle playlist color tag (in playlists)"},
         {"q",         "quit"},

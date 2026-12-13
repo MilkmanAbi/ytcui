@@ -22,7 +22,7 @@ Built in C++17 with ncurses. Plays via mpv, fetches via **ytcui-dl** (built-in, 
 <p align="center">
   <img src="Pictures/01-sort-and-filter.png" alt="Sorting and filtering options over the search results" width="1100">
   <br>
-  <em>Sort by relevance, upload date, view count or rating, and filter the type or length of results.</em>
+  <em>Sort by relevance, upload date or view count, and filter by length.</em>
 </p>
 
 </details>
@@ -211,6 +211,7 @@ All playback and navigation keys are configurable via `Ctrl-S` → Accelerators,
 | `+` / `-` | Volume up / down ±5% (global) |
 | `<` / `>` | Seek back / forward 10s (global) |
 | `s` | Sort & filter |
+| `m` | Load more results |
 | `n` | New playlist (in Playlists tab) |
 | `g` / `G` | Jump to top / bottom of results |
 | `q` | Quit |
@@ -360,11 +361,14 @@ Browser-cookie login is available from the action menu. YouTube changes can affe
     "top":         "g",
     "bottom":      "G",
     "sort":        "s",
-    "new_playlist": "n"
+    "new_playlist": "n",
+    "more_results": "m"
   },
   "colors": {}
 }
 ```
+
+`max_results` is how many videos a search loads (1-200). Press `m` in the results to load that many more.
 
 Data lives in:
 - `~/.config/ytcui/` — config

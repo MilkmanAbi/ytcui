@@ -185,6 +185,7 @@ void Config::load() {
             bind("bottom",      keys.bottom);
             bind("sort",        keys.sort);
             bind("new_playlist", keys.new_playlist);
+            bind("more_results", keys.more_results);
             bind("timer", keys.timer);
         }
     } catch (...) {}
@@ -255,6 +256,7 @@ void Config::save() {
         keys_obj["bottom"]       = key_config_name(keys.bottom);
         keys_obj["sort"]         = key_config_name(keys.sort);
         keys_obj["new_playlist"] = key_config_name(keys.new_playlist);
+        keys_obj["more_results"] = key_config_name(keys.more_results);
         keys_obj["timer"] = key_config_name(keys.timer);
         keys_obj["select"] = key_config_name(keys.select);
         keys_obj["back"] = key_config_name(keys.back);

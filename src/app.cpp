@@ -42,6 +42,7 @@ static const AccelRow kAccelRows[] = {
     {"Jump to bottom",   &Config::KeyBindings::bottom},
     {"Sort menu",        &Config::KeyBindings::sort},
     {"New playlist",     &Config::KeyBindings::new_playlist},
+    {"More results",     &Config::KeyBindings::more_results},
     {"Quit",             &Config::KeyBindings::quit},
     {"Sleep timer",      &Config::KeyBindings::timer},
 };
@@ -697,6 +698,9 @@ int App::run() {
             char sbuf[32]; snprintf(sbuf, sizeof(sbuf), ">> %d:%02d", t / 60, t % 60);
             state_.status_message = sbuf;
         }
+        else if (state_.status_message == "__MORE_RESULTS__") {
+            load_more_results();
+        }
         else if (state_.status_message == "__APPLY_TIMER__") {
             apply_timer_input();
         }
@@ -736,6 +740,7 @@ int App::run() {
             state_.status_message == "__STREAM_SEC_HISTORY__") {
             bool lib = (state_.status_message == "__STREAM_SEC_LIBRARY__");
             state_.results.clear();
+            state_.results_from_search = false;
             state_.stream_on_playlists = false;
             if (lib) {
                 state_.stream_section = "Library";
@@ -774,6 +779,7 @@ int App::run() {
             const auto& pls = library_.playlists();
             int idx = state_.selected_result;
             state_.results.clear();
+            state_.results_from_search = false;
             if (idx >= 0 && idx < (int)pls.size()) {
                 state_.stream_section = pls[idx].name;
                 for (const auto& e : pls[idx].videos) {
@@ -1040,6 +1046,7 @@ void App::do_search() {
             tui_.render(state_, &library_);
             if (auto info = youtube_.get_video_info(p.video_id)) v = *info;
             state_.results = { v };
+            state_.results_from_search = false;
             state_.selected_result = 0;
             state_.results_scroll  = 0;
             state_.actions_visible = true;
@@ -1077,11 +1084,39 @@ void App::do_search() {
                                                          : "Search failed: " + youtube_.error();
     } else {
         state_.results = std::move(results);
+        state_.results_from_search = true;
         state_.status_message = std::to_string(state_.results.size()) + " results";
         state_.active_tab = Tab::Results;
         state_.focus = Panel::Results;
         prefetch_thumbnails();
     }
+}
+
+// Append the next batch of the current search and jump to it.
+void App::load_more_results() {
+    if (!state_.results_from_search || state_.results.empty()) {
+        state_.status_message = "Search for something first (._.)";
+        return;
+    }
+    if (!youtube_.has_more()) {
+        state_.status_message = "No more results (._.)";
+        return;
+    }
+    state_.status_message = "Loading more... (>_<)";
+    tui_.render(state_, &library_);
+    auto more = youtube_.search_more(config_.max_results);
+    if (more.empty()) {
+        state_.status_message = youtube_.error().empty() ? "No more results (._.)"
+                                                         : "Search failed: " + youtube_.error();
+        return;
+    }
+    const int first = (int)state_.results.size();
+    for (auto& v : more) state_.results.push_back(std::move(v));
+    state_.selected_result = first;
+    state_.results_scroll  = first;   // the renderer clamps this
+    state_.status_message  = std::to_string(more.size()) + " more, " +
+                             std::to_string(state_.results.size()) + " in total";
+    prefetch_thumbnails();
 }
 
 void App::prefetch_thumbnails() {
