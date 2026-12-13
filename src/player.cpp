@@ -17,21 +17,14 @@
 
 namespace ytui {
 
-Player::Player() {
-    death_pipe_[0] = -1;
-    death_pipe_[1] = -1;
-}
+static constexpr int kMaxVolume = 130;   // mpv's own default limit
+
+Player::Player() = default;
 
 Player::~Player() { stop(); }
 
 bool Player::is_available() {
     return system("which mpv > /dev/null 2>&1") == 0;
-}
-
-void Player::play(const std::string& url, const std::string& title, PlayMode mode) {
-    stop();
-    rungs_.clear();
-    play_direct(url, title, mode);
 }
 
 void Player::stop() {
@@ -41,32 +34,29 @@ void Player::stop() {
     kill_mpv();
     playing_ = false;
     paused_  = false;
+    stopped_by_signal_ = false;
+    end_.reset();
     current_title_.clear();
 }
 
-void Player::close_death_pipe() {}
-
 bool Player::toggle_pause() {
     if (!playing_ || mpv_pid_ <= 0) return false;
-    if (ipc_.connected() && ipc_.toggle_pause()) {
-        paused_ = !paused_;   // optimistic; pump() will confirm from mpv
+    if (!stopped_by_signal_ && ipc_.connected() && ipc_.toggle_pause()) {
+        paused_ = !paused_;   // optimistic; tick() will confirm from mpv
         Log::write("IPC %s pid=%d", paused_ ? "paused" : "resumed", mpv_pid_);
     } else {
-        // Fallback: SIGSTOP/SIGCONT (laggy but works without IPC)
-        if (paused_) {
-            kill(-mpv_pid_, SIGCONT);
-            paused_ = false;
-        } else {
-            kill(-mpv_pid_, SIGSTOP);
-            paused_ = true;
-        }
+        // Before the IPC is up: SIGSTOP/SIGCONT. A stopped mpv can't read the
+        // socket, so it has to be woken the same way.
+        kill(-mpv_pid_, stopped_by_signal_ ? SIGCONT : SIGSTOP);
+        stopped_by_signal_ = !stopped_by_signal_;
+        paused_ = stopped_by_signal_;
         Log::write("Signal %s pgid -%d (IPC unavailable)", paused_ ? "paused" : "resumed", mpv_pid_);
     }
     return paused_;
 }
 
 bool Player::volume_up(int step) {
-    current_volume_ = std::min(150, current_volume_ + step);
+    current_volume_ = std::min(kMaxVolume, current_volume_ + step);
     if (ipc_.connected()) return ipc_.adjust_volume(step);
     return false;
 }
@@ -78,21 +68,22 @@ bool Player::volume_down(int step) {
 }
 
 bool Player::set_volume(int vol) {
-    current_volume_ = std::clamp(vol, 0, 150);
+    current_volume_ = std::clamp(vol, 0, kMaxVolume);
     if (ipc_.connected()) return ipc_.set_volume(current_volume_);
     return false;
 }
 
 int Player::get_volume() const {
-    // Prefer mpv's reported volume when we have it; else our local shadow.
-    if (ipc_.connected() && ipc_.volume() >= 0) return ipc_.volume();
-    return current_volume_;
+    return current_volume_;   // tick() keeps it in step with mpv
 }
 
 void Player::tick() {
     if (!playing_) return;
     if (!ipc_.connected()) ipc_.try_connect();  // one cheap attempt per frame
     ipc_.pump();                                 // drain events, refresh cache
+    // Follow changes made in mpv's own window.
+    if (ipc_.connected() && ipc_.volume() >= 0) current_volume_ = ipc_.volume();
+    if (ipc_.connected() && ipc_.position() >= 0 && !stopped_by_signal_) paused_ = ipc_.paused();
 }
 
 // Seeks go through an absolute, position-aware target rather than a bare
@@ -135,32 +126,39 @@ bool Player::seek_to(double secs) {
     return ipc_.seek_absolute(target);
 }
 
-bool Player::is_playing() const {
+bool Player::is_playing() {
     if (!playing_ || mpv_pid_ <= 0) return false;
     int status = 0;
-    pid_t r = waitpid(mpv_pid_, &status, WNOHANG);
-    if (r == mpv_pid_) {
-        const_cast<Player*>(this)->playing_ = false;
-        const_cast<Player*>(this)->mpv_pid_ = -1;
-        return false;
-    }
-    if (r < 0) {
-        const_cast<Player*>(this)->playing_ = false;
-        const_cast<Player*>(this)->mpv_pid_ = -1;
-        return false;
-    }
-    if (kill(-mpv_pid_, 0) < 0 && errno == ESRCH) {
-        waitpid(mpv_pid_, &status, WNOHANG);
-        const_cast<Player*>(this)->playing_ = false;
-        const_cast<Player*>(this)->mpv_pid_ = -1;
-        return false;
-    }
-    return true;
+    const pid_t r = waitpid(mpv_pid_, &status, WNOHANG);
+    if (r == 0 || (r < 0 && errno == EINTR)) return true;
+    mpv_exited(r > 0 ? status : 0);
+    return false;
 }
 
-std::string Player::now_playing() const {
-    if (is_playing()) return current_title_;
-    return "";
+// mpv is gone; work out why from its last words on the socket.
+void Player::mpv_exited(int status) {
+    ipc_.pump();
+    const std::string& reason = ipc_.end_reason();
+    End end;
+    end.position = ipc_.last_position();
+    end.duration = ipc_.last_duration();
+    end.finished = reason == "eof" ||
+        (reason.empty() && end.duration > 0 && end.position >= end.duration - 3);
+    end.failed = !end.finished && (reason == "error" ||
+        (WIFEXITED(status) && WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 4));
+    Log::write("mpv exited: reason=%s status=%d at %.1f/%.1f",
+               reason.empty() ? "?" : reason.c_str(), status, end.position, end.duration);
+    ipc_.disconnect();
+    ipc_.cleanup();
+    mpv_pid_ = -1;
+    playing_ = false;
+    paused_  = false;
+    stopped_by_signal_ = false;
+    end_ = end;
+}
+
+std::string Player::now_playing() {
+    return is_playing() ? current_title_ : std::string();
 }
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -246,22 +244,27 @@ static bool spawn_mpv(const std::vector<std::string>& args, pid_t& out_pid, bool
     }
 }
 
-// All modes resolve through the same runtime backend dispatch.
-void Player::play_piped(const std::string& url, const std::string& title, PlayMode mode) {
-    play_direct(url, title, mode);
-}
-
-void Player::play_direct(const std::string& url, const std::string& title, PlayMode mode) {
+bool Player::play(const std::string& url, const std::string& title, PlayMode mode,
+                  int start_seconds) {
+    stop();
+    error_.clear();
     ResolvedStreams streams;
     rungs_.clear();
     try { streams = resolve_playback(url, mode, opts_); }
     catch (const std::exception& error) {
+        error_ = error.what();
         Log::write("Playback failed: %s", error.what());
-        return;
+        return false;
     }
     rungs_ = streams.rungs;
-    std::vector<std::string> args{opts_.mpv_path, "--no-terminal", vol_flag(opts_.volume), "--ytdl=no",
-                                  "--title=" + title};
+    backend_used_ = streams.backend;
+    std::vector<std::string> args{opts_.mpv_path, "--no-terminal", vol_flag(current_volume_), "--ytdl=no",
+                                  "--title=" + title,
+                                  // The queue moves on when mpv exits, so it has to.
+                                  "--idle=no", "--keep-open=no"};
+    if (start_seconds > 0) args.push_back("--start=" + std::to_string(start_seconds));
+    if (opts_.verbose_mpv || Log::is_logdump())
+        args.push_back("--log-file=" + Log::get_log_dir() + "/mpv.log");
     if (mode == PlayMode::Video) {
         args.insert(args.end(), {"--force-window=yes", "--geometry=854x480",
                                  "--autofit-larger=70%", "--autofit-smaller=640x360"});
@@ -280,48 +283,30 @@ void Player::play_direct(const std::string& url, const std::string& title, PlayM
         : streams.backend == BackendKind::YtcuiWe ? "ytcui-we" : "yt-dlp";
     Log::write("Playback resolved by %s", backend);
     std::string sock = ipc_.init_socket();
-    if (spawn_mpv(args, mpv_pid_, Log::is_logdump(), sock)) {
-        playing_ = true;
-        current_title_ = title;
-        current_volume_ = opts_.volume;
-        ipc_.try_connect();
+    if (!spawn_mpv(args, mpv_pid_, Log::is_logdump(), sock)) {
+        error_ = "could not start " + opts_.mpv_path;
+        return false;
     }
-}
-
-void Player::play_xdg(const std::string& url, const std::string& title) {
-    Log::write("xdg/open: %s", url.c_str());
-    pid_t pid = fork();
-    if (pid == 0) {
-        child_setup(false);
-#if defined(__APPLE__) && defined(__MACH__)
-        execlp("open", "open", url.c_str(), nullptr);
-#else
-        execlp("xdg-open", "xdg-open", url.c_str(), nullptr);
-#endif
-        _exit(127);
-    } else if (pid > 0) {
-        usleep(10000);
-        mpv_pid_       = pid;
-        playing_       = true;
-        current_title_ = title;
-    } else {
-        Log::write("fork failed: %s", strerror(errno));
-    }
+    playing_ = true;
+    current_title_ = title;
+    ipc_.try_connect();
+    return true;
 }
 
 void Player::kill_mpv() {
     if (mpv_pid_ <= 0) return;
     Log::write("Killing pgid -%d", mpv_pid_);
     kill(-mpv_pid_, SIGTERM);
-    int status;
-    pid_t r = waitpid(mpv_pid_, &status, WNOHANG);
-    if (r == 0) {
-        usleep(300000);
+    if (stopped_by_signal_) kill(-mpv_pid_, SIGCONT);   // or it can't act on it
+    int status = 0;
+    pid_t r = 0;
+    for (int i = 0; i < 50 && r == 0; ++i) {
         r = waitpid(mpv_pid_, &status, WNOHANG);
-        if (r == 0) {
-            kill(-mpv_pid_, SIGKILL);
-            waitpid(mpv_pid_, &status, 0);
-        }
+        if (r == 0) usleep(10000);
+    }
+    if (r == 0) {
+        kill(-mpv_pid_, SIGKILL);
+        waitpid(mpv_pid_, &status, 0);
     }
     mpv_pid_ = -1;
 }

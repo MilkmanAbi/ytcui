@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
                 CHECK(result.user_agent == "fixture UA"); CHECK(result.rungs.front().first == 1080);
             } else {
                 std::string format = mode == PlayMode::Video
-                    ? "bestvideo[height<=720]+bestaudio/best[height<=720]" : "bestaudio/best";
+                    ? "bestvideo[height<=720]+bestaudio/best[height<=720]/best" : "bestaudio/best";
                 json expected = {"--dump-single-json", "--no-warnings", "--no-playlist", "-f", format,
                                  "--cookies", options.cookies_file, "--", url};
                 CHECK(args == expected);

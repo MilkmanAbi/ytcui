@@ -11,8 +11,9 @@ namespace ytui {
 static ResolvedStreams native_resolve(const std::string& url, PlayMode mode,
                                       const PlayerOptions& options) {
     auto& client = ytfast::InnertubeClient::get_instance();
-    client.clear_cookies();
-    if (!options.cookies_file.empty() && !client.set_cookies_file(options.cookies_file))
+    // Only clear when there are none: clearing also drops the prefetched URLs.
+    if (options.cookies_file.empty()) client.clear_cookies();
+    else if (!client.set_cookies_file(options.cookies_file))
         throw std::runtime_error("cannot load YouTube cookies file");
     auto info = client.get_stream_formats(ytfast::extract_video_id(url));
     ResolvedStreams result;
@@ -26,6 +27,8 @@ static ResolvedStreams native_resolve(const std::string& url, PlayMode mode,
         if (result.video_url.empty()) result.video_url = info.hls_url;
     } else {
         result.video_url = client.select_best_video_stream(info.formats, options.preferred_height);
+        if (result.video_url.empty())   // nothing that small, so take what there is
+            result.video_url = client.select_best_video_stream(info.formats, 0);
         if (result.video_url.empty()) result.video_url = info.hls_url;
         else if (!client.is_muxed(info.formats, result.video_url))
             result.audio_url = client.select_best_audio_stream(info.formats);
@@ -39,7 +42,8 @@ static ResolvedStreams dlp_resolve(const std::string& url, PlayMode mode,
     std::string cap = options.preferred_height > 0
         ? "[height<=" + std::to_string(options.preferred_height) + "]" : "";
     std::string format = mode == PlayMode::Video
-        ? "bestvideo" + cap + "+bestaudio/best" + cap : "bestaudio/best";
+        ? "bestvideo" + cap + "+bestaudio/best" + cap + (cap.empty() ? "" : "/best")
+        : "bestaudio/best";
     std::vector<std::string> args{options.ytdlp_path, "--dump-single-json", "--no-warnings",
                                   "--no-playlist", "-f", format};
     if (!options.cookies_file.empty()) args.insert(args.end(), {"--cookies", options.cookies_file});

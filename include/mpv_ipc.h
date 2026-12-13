@@ -51,6 +51,12 @@ public:
     bool   paused()   const { return paused_; }
     bool   have_progress() const { return dur_ > 0.0; }
 
+    // Why mpv stopped: "eof", "quit", "error"... or "" if it never said.
+    const std::string& end_reason() const { return end_reason_; }
+    // Like position()/duration(), but still set after the file was unloaded.
+    double last_position() const { return last_pos_; }
+    double last_duration() const { return last_dur_; }
+
 private:
     int fd_ = -1;
     std::string path_;
@@ -60,6 +66,9 @@ private:
     // cached, observed properties
     double pos_ = -1.0;
     double dur_ = -1.0;
+    double last_pos_ = -1.0;
+    double last_dur_ = -1.0;
+    std::string end_reason_;
     int    vol_ = -1;
     bool   paused_ = false;
     int    stall_frames_ = 0;   // frames connected with no position data yet

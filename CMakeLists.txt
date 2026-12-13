@@ -219,6 +219,13 @@ target_include_directories(test_app_lifetime PRIVATE ${YTCUI_INCLUDE_DIRS})
 target_compile_definitions(test_app_lifetime PRIVATE YTUI_VERSION="${YTCUI_VERSION_STR}" YTCUI_VERSION="${YTCUI_VERSION_STR}" USE_YTCUIDL)
 target_link_libraries(test_app_lifetime PRIVATE ${CORE_TEST_LIBS} ${CURSES_LIBRARIES})
 add_test(NAME test_app_lifetime COMMAND test_app_lifetime)
+
+add_executable(test_playback tests/test_playback.cpp ${APP_TEST_SRCS} ${CORE_SRCS} ${QRCODEGEN_SRCS})
+target_include_directories(test_playback PRIVATE ${YTCUI_INCLUDE_DIRS})
+target_compile_definitions(test_playback PRIVATE YTUI_VERSION="${YTCUI_VERSION_STR}" YTCUI_VERSION="${YTCUI_VERSION_STR}" USE_YTCUIDL)
+target_link_libraries(test_playback PRIVATE ${CORE_TEST_LIBS} ${CURSES_LIBRARIES})
+add_test(NAME test_playback COMMAND test_playback)
+set_tests_properties(test_playback PROPERTIES TIMEOUT 120)
 add_test(NAME installed_bundle COMMAND ${CMAKE_COMMAND} "-DBUILD_DIR=${CMAKE_BINARY_DIR}" -P ${CMAKE_SOURCE_DIR}/tests/installed_bundle.cmake)
 
 add_executable(test_tui tests/test_tui.cpp src/tui.cpp src/termcaps.cpp src/input.cpp src/config.cpp ${CORE_SRCS} ${QRCODEGEN_SRCS})

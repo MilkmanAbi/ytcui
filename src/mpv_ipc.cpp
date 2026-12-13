@@ -23,6 +23,11 @@ std::string MpvIPC::init_socket() {
     else
         path_ = "/tmp/ytcui-mpv-" + std::to_string(getpid()) + ".sock";
     unlink(path_.c_str());
+    // A new mpv: nothing known about the previous file applies to it.
+    pos_ = dur_ = last_pos_ = last_dur_ = -1.0;
+    vol_ = -1;
+    paused_ = false;
+    end_reason_.clear();
     return path_;
 }
 
@@ -104,16 +109,22 @@ static bool json_field(const std::string& s, const char* key, std::string& out) 
 
 void MpvIPC::handle_line(const std::string& line) {
     if (line.find("\"event\"") == std::string::npos) return;
-    if (line.find("property-change") == std::string::npos) return;
 
     std::string name, data;
+    if (json_field(line, "event", name) && name == "end-file") {
+        json_field(line, "reason", end_reason_);
+        return;
+    }
+    if (name != "property-change") return;
     if (!json_field(line, "name", name)) return;
     bool has_data = json_field(line, "data", data);
 
     if (name == "time-pos") {
         pos_ = has_data ? atof(data.c_str()) : -1.0;
+        if (has_data) last_pos_ = pos_;
     } else if (name == "duration") {
         dur_ = has_data ? atof(data.c_str()) : -1.0;
+        if (has_data) last_dur_ = dur_;
     } else if (name == "volume") {
         if (has_data) vol_ = (int)(atof(data.c_str()) + 0.5);
     } else if (name == "pause") {

@@ -8,6 +8,7 @@
 #include "compat.h"
 #include "core/url.h"
 #include "core/share.h"
+#include "core/text.h"
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -54,11 +55,16 @@ static inline void shell(const std::string& cmd) {
     int r = system(cmd.c_str()); (void)r;
 }
 
+static const char* backend_name(BackendKind k) {
+    return k == BackendKind::YtcuiDl ? "ytcui-dl" : k == BackendKind::YtcuiWe ? "ytcui-we" : "yt-dlp";
+}
+
 static Video entry_to_video(const VideoEntry& e) {
     Video v;
     v.id = e.id; v.title = e.title; v.channel = e.channel;
     v.channel_id = e.channel_id; v.thumbnail_url = e.thumbnail_url;
     v.duration_seconds = e.duration_seconds;
+    v.duration = ytcui::txt::duration(e.duration_seconds);
     return v;
 }
 
@@ -427,7 +433,9 @@ int App::run() {
     state_.status_message = rgreet();
     watch_state_.load();
 
-    bool was_playing = false;
+    state_.loop_enabled = config_.loop_video;
+    if (config_.sleep_seconds > 0) timer_.set(config_.sleep_seconds);
+
     std::string sb_loaded_for;  // video_id for which SB was last requested
     int prev_ui_mode = -1;
 
@@ -445,6 +453,8 @@ int App::run() {
             state_.playback_pos = player_.get_position();
             state_.playback_dur = player_.get_duration();
             state_.playback_vol = player_.get_volume();
+            if (std::chrono::steady_clock::now() - position_saved_ > std::chrono::seconds(15))
+                remember_position();
         } else {
             state_.playback_pos = 0;
             state_.playback_dur = 0;
@@ -452,20 +462,11 @@ int App::run() {
 
         // v5: end-of-play detection + sleep timer + SponsorBlock
         {
-            bool just_ended   = was_playing && !state_.is_playing;
-            bool just_started = !was_playing && state_.is_playing;
-            was_playing = state_.is_playing;
-            if (just_ended)   on_video_end();
-            // Kick off a SB fetch whenever a NEW video starts (or a fresh play
-            // after the last one ended). Compare against the video_id we already
-            // fetched so we don't re-fetch on resume-from-pause.
-            if (just_started || (state_.is_playing && !state_.now_playing_id.empty()
-                                  && state_.now_playing_id != sb_loaded_for)) {
-                if (state_.now_playing_id != sb_loaded_for) {
-                    if (start_sb_fetch(state_.now_playing_id))
-                        sb_loaded_for = state_.now_playing_id;
-                }
-            }
+            if (auto end = player_.take_end()) on_video_end(*end);
+            // One SponsorBlock lookup per video, retried while another is running.
+            if (state_.is_playing && state_.now_playing_id != sb_loaded_for &&
+                start_sb_fetch(state_.now_playing_id))
+                sb_loaded_for = state_.now_playing_id;
         }
         tick_timer();
         tick_sponsorblock();
@@ -575,6 +576,15 @@ int App::run() {
                     Config::key_display(config_.keys.*(kAccelRows[i].field)));
             }
         }
+
+        // While something plays its title has the bar, so show a new message
+        // there for a few seconds first.
+        const auto now = std::chrono::steady_clock::now();
+        if (state_.status_message != last_status_) {
+            last_status_ = state_.status_message;
+            status_changed_ = now;
+        }
+        state_.status_fresh = now - status_changed_ < std::chrono::seconds(4);
 
         update_thumbnails();
         tui_.render(state_, &library_);
@@ -703,9 +713,8 @@ int App::run() {
                 Video v = queue_.items()[state_.queue_sel];
                 queue_.remove((std::size_t)state_.queue_sel);
                 sync_queue_display();
-                player_.stop();
-                start_play(v, PlayMode::Audio);
-                state_.status_message = "Playing: " + v.title;
+                failed_in_a_row_ = 0;
+                start_play(v, queue_mode());
                 state_.show_queue = false;
                 state_.focus = Panel::Results;
             } else {
@@ -735,6 +744,7 @@ int App::run() {
             bool lib = (state_.status_message == "__STREAM_SEC_LIBRARY__");
             state_.results.clear();
             state_.results_from_search = false;
+            state_.results_list_id.clear();
             state_.stream_on_playlists = false;
             if (lib) {
                 state_.stream_section = "Library";
@@ -748,9 +758,7 @@ int App::run() {
                 const auto& h = library_.history();
                 // history is oldest→newest; show newest first
                 for (auto it = h.rbegin(); it != h.rend(); ++it) {
-                    Video v; v.id = it->id; v.title = it->title; v.channel = it->channel;
-                    v.channel_id = it->channel_id; v.thumbnail_url = it->thumbnail_url;
-                    state_.results.push_back(v);
+                    state_.results.push_back(entry_to_video(*it));
                 }
             }
             state_.selected_result = 0;
@@ -774,13 +782,11 @@ int App::run() {
             int idx = state_.selected_result;
             state_.results.clear();
             state_.results_from_search = false;
+            state_.results_list_id.clear();
             if (idx >= 0 && idx < (int)pls.size()) {
                 state_.stream_section = pls[idx].name;
-                for (const auto& e : pls[idx].videos) {
-                    Video v; v.id = e.id; v.title = e.title; v.channel = e.channel;
-                    v.channel_id = e.channel_id; v.thumbnail_url = e.thumbnail_url;
-                    state_.results.push_back(v);
-                }
+                state_.results_list_id = pls[idx].id;
+                for (const auto& e : pls[idx].videos) state_.results.push_back(entry_to_video(e));
             }
             state_.stream_on_playlists = false;
             state_.selected_result = 0;
@@ -792,7 +798,6 @@ int App::run() {
             bool audio = (state_.status_message == "__STREAM_PLAY_AUDIO__");
             if (!state_.results.empty() &&
                 state_.selected_result < (int)state_.results.size()) {
-                state_.stream_now    = state_.results[state_.selected_result];
                 state_.stream_screen = (int)StreamScreen::Playing;
                 execute_action(audio ? Action::PlayAudio : Action::PlayVideo);
             } else {
@@ -989,8 +994,6 @@ int App::run() {
                 // In streamlined mode, play actions should land on the Playing screen.
                 if (state_.ui_mode == 1 &&
                     (act == Action::PlayVideo || act == Action::PlayAudio || act == Action::PlayAudioLoop)) {
-                    if (!state_.results.empty() && state_.selected_result < (int)state_.results.size())
-                        state_.stream_now = state_.results[state_.selected_result];
                     state_.stream_screen = (int)StreamScreen::Playing;
                 }
             }
@@ -1023,6 +1026,7 @@ int App::run() {
         }
     }
 
+    remember_position();
     tui_.shutdown();
     return 0;
 }
@@ -1039,8 +1043,10 @@ void App::do_search() {
             state_.status_message = "Looking up link... (>_<)";
             tui_.render(state_, &library_);
             if (auto info = youtube_.get_video_info(p.video_id)) v = *info;
+            v.start_seconds = p.start_seconds;
             state_.results = { v };
             state_.results_from_search = false;
+            state_.results_list_id.clear();
             state_.selected_result = 0;
             state_.results_scroll  = 0;
             state_.actions_visible = true;
@@ -1078,6 +1084,7 @@ void App::do_search() {
     } else {
         state_.results = std::move(results);
         state_.results_from_search = true;
+        state_.results_list_id.clear();
         state_.status_message = std::to_string(state_.results.size()) + " results";
         state_.active_tab = Tab::Results;
         state_.focus = Panel::Results;
@@ -1203,30 +1210,9 @@ void App::execute_action(Action action) {
     const auto& v = state_.results[state_.selected_result];
 
     switch (action) {
-        case Action::PlayVideo: {
-            state_.status_message = "Loading video... (~_~)";
-            tui_.render(state_, &library_);
-            library_.add_to_history(v.id, v.title, v.channel, v.channel_id);
-            start_play(v, PlayMode::Video);
-            state_.status_message = "Playing: " + v.title;
-            return;
-        }
-        case Action::PlayAudio: {
-            state_.status_message = "Loading audio... (~_~)";
-            tui_.render(state_, &library_);
-            library_.add_to_history(v.id, v.title, v.channel, v.channel_id);
-            start_play(v, PlayMode::Audio);
-            state_.status_message = "Playing audio: " + v.title;
-            return;
-        }
-        case Action::PlayAudioLoop: {
-            state_.status_message = "Loading loop... (~_~)";
-            tui_.render(state_, &library_);
-            library_.add_to_history(v.id, v.title, v.channel, v.channel_id);
-            start_play(v, PlayMode::AudioLoop);
-            state_.status_message = "Looping: " + v.title;
-            return;
-        }
+        case Action::PlayVideo: play_from_results(PlayMode::Video); return;
+        case Action::PlayAudio: play_from_results(PlayMode::Audio); return;
+        case Action::PlayAudioLoop: play_from_results(PlayMode::AudioLoop); return;
         case Action::PauseToggle: {
             player_.toggle_pause();
             state_.is_paused = player_.is_paused();
@@ -1319,35 +1305,12 @@ void App::execute_playlist_action(Action action) {
     const Playlist* pl = library_.get_playlist(state_.current_playlist_id);
     if (!pl || state_.playlist_video_idx >= (int)pl->videos.size()) return;
     const auto& v = pl->videos[state_.playlist_video_idx];
+    failed_in_a_row_ = 0;
 
     switch (action) {
-        case Action::PlayVideo: {
-            state_.status_message = "Loading video... (~_~)";
-            tui_.render(state_, &library_);
-            library_.add_to_history(v.id, v.title, v.channel, v.channel_id,
-                                    v.thumbnail_url, v.duration_seconds);
-            start_play(entry_to_video(v), PlayMode::Video);
-            state_.status_message = "Playing: " + v.title;
-            return;
-        }
-        case Action::PlayAudio: {
-            state_.status_message = "Loading audio... (~_~)";
-            tui_.render(state_, &library_);
-            library_.add_to_history(v.id, v.title, v.channel, v.channel_id,
-                                    v.thumbnail_url, v.duration_seconds);
-            start_play(entry_to_video(v), PlayMode::Audio);
-            state_.status_message = "Playing audio: " + v.title;
-            return;
-        }
-        case Action::PlayAudioLoop: {
-            state_.status_message = "Loading loop... (~_~)";
-            tui_.render(state_, &library_);
-            library_.add_to_history(v.id, v.title, v.channel, v.channel_id,
-                                    v.thumbnail_url, v.duration_seconds);
-            start_play(entry_to_video(v), PlayMode::AudioLoop);
-            state_.status_message = "Looping: " + v.title;
-            return;
-        }
+        case Action::PlayVideo: play_from_list(pl->id, entry_to_video(v), PlayMode::Video); return;
+        case Action::PlayAudio: play_from_list(pl->id, entry_to_video(v), PlayMode::Audio); return;
+        case Action::PlayAudioLoop: play_from_list(pl->id, entry_to_video(v), PlayMode::AudioLoop); return;
         case Action::PauseToggle:
             player_.toggle_pause();
             state_.is_paused = player_.is_paused();
@@ -1732,41 +1695,96 @@ void App::tick_timer() {
             player_.toggle_pause();
             state_.is_paused = true;
         }
+        timer_.cancel();   // or it would count as still running
         state_.status_message = "Sleep timer fired — paused (zzz)";
         Log::write("SleepTimer fired");
     }
 }
 
-void App::on_video_end() {
-    // Record the finished video in watch state
-    if (!state_.now_playing.empty())
-        watch_state_.record(state_.now_playing_id, state_.now_playing, "", 0, 0, /*finished=*/true);
+// What a queued item plays as: the same way as what came before it.
+PlayMode App::queue_mode() const {
+    if (track_.empty()) return PlayMode::Audio;
+    return state_.play_mode == PlayMode::Video ? PlayMode::Video : PlayMode::Audio;
+}
 
-    // Streamlined mode always loops by default (unless config overrides it).
-    bool effective_loop = state_.loop_enabled
-                       || (config_.streamlined_loop && state_.ui_mode == 1);
+// mpv exited by itself: the video ended, failed, or its window was closed.
+void App::on_video_end(const Player::End& end) {
+    if (end.position >= 0) record_position(end.position, end.duration, end.finished);
 
-    // Loop: replay the same video if loop is enabled and no queue entry follows
-    if (effective_loop && queue_.empty()) {
-        const Video* target = nullptr;
-        if (!state_.results.empty() && state_.selected_result < (int)state_.results.size())
-            target = &state_.results[state_.selected_result];
-        else if (!state_.stream_now.empty())
-            target = &state_.stream_now;
-        if (target) {
-            start_play(*target, PlayMode::Audio);
-            state_.status_message = "Looping: " + target->title;
+    if (end.failed) {
+        state_.status_message = "Couldn't play: " + track_.title;
+        ++failed_in_a_row_;
+    } else {
+        failed_in_a_row_ = 0;
+    }
+    play_next(end.finished, end.failed);
+}
+
+// Pick what follows. Skips over what won't play, but gives up after three in a
+// row: by then something else is wrong.
+void App::play_next(bool finished, bool failed) {
+    while (failed_in_a_row_ < 3) {
+        bool ok = false;
+        if (!queue_.empty()) {
+            const Video next = queue_.take();
+            sync_queue_display();
+            ok = start_play(next, queue_mode());
+        } else if (!finished && !failed) {
+            state_.status_message = "Stopped: " + track_.title;   // the player was closed
+            return;
+        } else if (state_.loop_enabled && finished) {
+            ok = start_play(Video(track_), queue_mode(), 0);
+        } else if (const Playlist* pl = playing_list(); pl && config_.loop_playlist && config_.autoplay != "off") {
+            size_t i = 0;
+            while (i < pl->videos.size() && pl->videos[i].id != list_video_id_) ++i;
+            if (i == pl->videos.size()) return;   // it was removed meanwhile
+            const Video next = entry_to_video(pl->videos[(i + 1) % pl->videos.size()]);
+            ok = play_from_list(pl->id, next, queue_mode());
+        } else if (config_.streamlined_loop && state_.ui_mode == 1 && finished) {
+            ok = start_play(Video(track_), queue_mode(), 0);
+        } else {
+            if (finished) state_.status_message = "Finished: " + track_.title;
+            return;
         }
-        return;
+        if (ok) return;
+        ++failed_in_a_row_;
+        finished = false;
+        failed = true;
     }
+}
 
-    // Queue: take the next item
-    if (!queue_.empty()) {
-        Video next = queue_.take();
-        sync_queue_display();
-        start_play(next, PlayMode::Audio);
-        state_.status_message = "Playing next: " + next.title;
+const Playlist* App::playing_list() const {
+    return playing_list_id_.empty() ? nullptr : library_.get_playlist(playing_list_id_);
+}
+
+bool App::play_from_list(const std::string& playlist_id, const Video& v, PlayMode mode) {
+    playing_list_id_ = playlist_id;
+    list_video_id_   = v.id;
+    return start_play(v, mode);
+}
+
+void App::play_from_results(PlayMode mode) {
+    const Video v = state_.results[state_.selected_result];
+    failed_in_a_row_ = 0;
+    if (!state_.results_list_id.empty()) {
+        play_from_list(state_.results_list_id, v, mode);
+    } else {
+        playing_list_id_.clear();
+        start_play(v, mode);
     }
+}
+
+void App::record_position(double position, double duration, bool finished) {
+    if (track_.empty() || track_.is_live || state_.play_mode == PlayMode::AudioLoop) return;
+    watch_state_.record(track_.id, track_.title, track_.channel, position, duration, finished);
+    watch_state_.save();
+    position_saved_ = std::chrono::steady_clock::now();
+}
+
+// Save where the current video is, if it is playing.
+void App::remember_position() {
+    if (player_.is_playing() && player_.get_position() > 0 && player_.get_duration() > 0)
+        record_position(player_.get_position(), player_.get_duration(), false);
 }
 
 void App::sync_queue_display() {
@@ -1812,9 +1830,7 @@ void App::switch_backend(BackendKind k) {
     state_.active_backend = k;
     config_.backend = k;
     config_.save();
-    const char* name = (k == BackendKind::YtcuiDl) ? "ytcui-dl (native)"
-                     : (k == BackendKind::YtcuiWe)  ? "ytcui-we"
-                     :                                 "yt-dlp";
+    const char* name = backend_name(k);
     state_.status_message = std::string("Backend: ") + name;
     Log::write("Backend switched to %s", name);
 }
@@ -1857,18 +1873,31 @@ void App::apply_resolution(int height) {
     state_.focus = Panel::Results;
     std::string label = (height == 0) ? "auto" : std::to_string(height) + "p";
     state_.status_message = "Quality: " + label;
-    // If currently playing video, restart to apply the new resolution
-    if (state_.is_playing && !state_.stream_now.empty()) {
-        start_play(state_.stream_now, state_.play_mode);
-    }
+    // Restart at the same spot to apply it.
+    if (state_.is_playing && state_.play_mode == PlayMode::Video)
+        start_play(Video(track_), state_.play_mode, std::max(0, (int)player_.get_position()));
 }
 
-void App::start_play(const Video& v, PlayMode mode) {
-    const bool new_video = state_.now_playing_id != v.id;
+// Start a video. `start` is where, in seconds; -1 means a link's timestamp or
+// where it was left last time.
+bool App::start_play(const Video& v, PlayMode mode, int start) {
+    remember_position();
+    bool resumed = false;
+    if (start < 0) {
+        start = v.start_seconds;
+        if (start == 0 && config_.resume_playback && mode != PlayMode::AudioLoop) {
+            start = (int)watch_state_.resume_position(v.id);
+            resumed = start > 0;
+        }
+    }
+    state_.status_message = "Loading: " + v.title;
+    tui_.render(state_, &library_);
+
+    const bool new_video  = state_.now_playing_id != v.id;
+    track_                = v;
     state_.now_playing_id = v.id;
     state_.stream_now     = v;
     state_.play_mode      = mode;
-    user_stopped_         = false;
     if (new_video) {
         std::lock_guard<std::mutex> lk(sb_mutex_);
         sb_segs_     = {};
@@ -1885,7 +1914,18 @@ void App::start_play(const Video& v, PlayMode mode) {
     opts.mpv_path = config_.mpv_path;
     opts.browser = Auth::get_configured_browser();
     player_.set_options(opts);
-    player_.play("https://www.youtube.com/watch?v=" + v.id, v.title, mode);
+    if (!player_.play("https://www.youtube.com/watch?v=" + v.id, v.title, mode, start)) {
+        state_.status_message = "Couldn't play: " + player_.error();
+        return false;
+    }
+    library_.add_to_history(v.id, v.title, v.channel, v.channel_id, v.thumbnail_url, v.duration_seconds);
+    state_.status_message = (mode == PlayMode::Video ? "Playing: " : mode == PlayMode::Audio
+                             ? "Playing audio: " : "Looping: ") + v.title;
+    if (resumed)
+        state_.status_message += " (from " + ytcui::txt::duration(start) + ")";
+    if (player_.backend_used() != config_.backend)
+        state_.status_message += std::string(" (via ") + backend_name(player_.backend_used()) + ")";
+    return true;
 }
 
 void App::sync_mode_transition(int from, int to) {

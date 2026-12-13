@@ -57,7 +57,13 @@ private:
     std::string             sb_video_id_;  // video_id of currently-loaded SB data
     std::chrono::steady_clock::time_point sb_last_seek_{};  // seek-storm latch
 
-    bool user_stopped_ = false;  // true when the user explicitly stopped playback
+    Video       track_;              // what is loaded in the player
+    std::string playing_list_id_;    // playlist it was started from, if any
+    std::string list_video_id_;      // and how far into it we are
+    int         failed_in_a_row_ = 0;
+    std::chrono::steady_clock::time_point position_saved_{};
+    std::string last_status_;
+    std::chrono::steady_clock::time_point status_changed_{};
 
     pid_t download_pid_ = -1;   // PID of in-progress background download, or -1
 
@@ -88,7 +94,14 @@ private:
     void apply_theme_live(const std::string& theme_name);  // re-theme, no restart
 
     // ── v5 feature handlers ───────────────────────────────────────────────────
-    void on_video_end();            // queue auto-advance + autoplay
+    void on_video_end(const Player::End& end);   // what to play next
+    PlayMode queue_mode() const;
+    const Playlist* playing_list() const;
+    void play_next(bool finished, bool failed);
+    bool play_from_list(const std::string& playlist_id, const Video& v, PlayMode mode);
+    void play_from_results(PlayMode mode);
+    void record_position(double position, double duration, bool finished);
+    void remember_position();
     void sync_queue_display();      // copy queue_ to state_.queue_items
     void handle_timer_key();        // open timer prompt (Ctrl-T)
     void apply_timer_input();       // parse and arm the typed duration
@@ -97,7 +110,7 @@ private:
     void open_res_menu();              // populate res_labels/heights from player ladder
     void apply_resolution(int height); // set preferred_height + restart playback
     void tick_timer();              // called each frame; pauses mpv when due
-    void start_play(const Video& v, PlayMode mode);     // single entry for all playback starts
+    bool start_play(const Video& v, PlayMode mode, int start = -1);   // every playback start
     void sync_mode_transition(int from, int to);         // called when ui_mode changes
     bool start_sb_fetch(const std::string& video_id);  // launch background fetch
     void tick_sponsorblock();       // called each frame; checks skip and updates summary

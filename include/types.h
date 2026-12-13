@@ -27,6 +27,7 @@ struct Video {
     std::string url;
     std::string description;
     bool is_live = false;
+    int  start_seconds = 0;   // from a link's t= parameter
 
     bool empty() const { return id.empty(); }
 };
@@ -125,6 +126,7 @@ struct AppState {
     int selected_result = 0;
     int results_scroll  = 0;
     bool results_from_search = false;   // false for a link or a library list
+    std::string results_list_id;        // set when results are a playlist's videos
 
     std::vector<ActionItem> actions;
     int selected_action  = 0;
@@ -134,6 +136,7 @@ struct AppState {
     Panel focus      = Panel::Search;
 
     std::string status_message;
+    bool status_fresh = false;   // changed in the last few seconds
     bool running = true;
 
     int term_w = 0, term_h = 0;

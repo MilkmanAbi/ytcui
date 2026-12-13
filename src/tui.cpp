@@ -1023,7 +1023,9 @@ void TUI::draw_message_bar(const AppState& state) {
     if (state.is_playing && !state.now_playing.empty()) {
         // Line 1: title + status
         std::string label = state.is_paused ? "[||] " : "[>] ";
-        std::string title_line = label + state.now_playing;
+        const bool message = state.status_fresh && !state.status_message.empty() &&
+                             state.status_message.rfind("__", 0) != 0;
+        std::string title_line = label + (message ? state.status_message : state.now_playing);
 
         // Volume indicator on the right
         char vol_buf[16];
@@ -2123,7 +2125,9 @@ void TUI::stream_playing(const AppState& state) {
     if (!state.timer_status.empty() && y < H - 1) {
         center_text(y, W, "⏱ " + state.timer_status, COLOR_PAIR(Color::TAG) | A_DIM);
     }
-    if (state.show_hints)
+    if (state.status_fresh)
+        stream_status(state);
+    else if (state.show_hints)
         center_text(H - 1, W, "space·+/-·</>·Ctrl-S·b·q", COLOR_PAIR(Color::BG) | A_DIM);
 }
 
