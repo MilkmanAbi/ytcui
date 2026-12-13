@@ -15,7 +15,7 @@ namespace ytui {
 struct PlayerOptions {
     bool no_hardware_accel = false;  // --no-ha: disables mpv hwdec
     bool no_cache          = false;  // --no-cache: disables mpv demuxer cache (debug)
-    bool verbose_mpv       = false;  // --mpv-verbose: don't silence mpv terminal output
+    bool verbose_mpv       = false;  // --mpv-verbose: keep an mpv.log
     int  volume            = 80;     // default volume (--volume)
     int  preferred_height  = 0;      // 0 = best available; set from config_.preferred_height
     BackendKind backend    = BackendKind::YtcuiDl;  // runtime backend for every playback mode

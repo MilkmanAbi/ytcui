@@ -2,6 +2,31 @@
 
 All notable changes to ytcui will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- `m` in the results loads more of the same search, without repeats (#10).
+- The installer offers ytcui-we and remembers the backend you pick.
+
+### Fixed
+- `max_results` works above 20, up to 200 (#10).
+- Searches use yt-dlp when it is the selected backend.
+- `install.sh` works on a clean system, and installs ytcui-we.
+- Resume playback and Loop playlist do what they say. Looping repeats the
+  video that was playing, as video or audio, not the highlighted one.
+- Playback errors are shown instead of "Playing".
+- Messages are visible while something plays.
+- Volume carries over to the next video, and changing quality keeps your place.
+- Subscribing and opening a channel work from search results again.
+- Sorting by upload date and the length filter. YouTube no longer supports
+  sorting by rating, so that is gone from the menu.
+- "Add to playlist" adds the video you picked.
+- Esc, Space, `?`, `q` and the other global keys work inside playlists.
+- Long lists scroll, and the last actions are reachable on an 80x24 terminal.
+- A damaged library or config file is copied before it is replaced, and a
+  symlinked config stays a symlink.
+- Thumbnails download a few at a time instead of all at once.
+
 ## [4.1.0] - 2026-08-27
 
 ### Changed

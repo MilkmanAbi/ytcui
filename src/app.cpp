@@ -1240,12 +1240,12 @@ void App::execute_action(Action action) {
         case Action::AddToQueue:
             queue_.add(v);
             sync_queue_display();
-            state_.status_message = "Added to queue: " + v.title.substr(0, 30);
+            state_.status_message = "Added to queue: " + v.title;
             return;
         case Action::PlayNext:
             queue_.play_next(v);
             sync_queue_display();
-            state_.status_message = "Play next: " + v.title.substr(0, 30);
+            state_.status_message = "Play next: " + v.title;
             return;
         case Action::LoopToggle:
             state_.loop_enabled = !state_.loop_enabled;

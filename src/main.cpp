@@ -535,7 +535,7 @@ static void print_help(const Ansi& C) {
     printf("  %s--volume%s <0-130>    starting volume (default 80)\n", C.GREEN, C.RESET);
     printf("  %s--no-ha%s             disable mpv hardware acceleration\n", C.GREEN, C.RESET);
     printf("  %s--no-cache%s          disable mpv demuxer cache\n", C.GREEN, C.RESET);
-    printf("  %s--mpv-verbose%s       don't silence mpv's own output\n\n", C.GREEN, C.RESET);
+    printf("  %s--mpv-verbose%s       write mpv's log to ~/.cache/ytcui/mpv.log\n\n", C.GREEN, C.RESET);
 
     printf("%sInstall / update%s\n", C.BOLD, C.RESET);
     printf("  %s--upgrade%s           update ytcui to the latest release\n", C.GREEN, C.RESET);

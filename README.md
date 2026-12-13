@@ -157,7 +157,7 @@ ytcui --install-info   # full install details + dependency status
 
 ### Three backends, no rebuild
 
-**Ctrl-B** cycles through **ytcui-dl → ytcui-we → yt-dlp**. You can also choose a backend in **Ctrl-S → General**. ytcui-dl is built in; ytcui-we ships as a companion executable; yt-dlp is an optional external backend.
+**Ctrl-B** cycles through **ytcui-dl → yt-dlp → ytcui-we**. You can also choose a backend in **Ctrl-S → General**. ytcui-dl is built in; ytcui-we ships as a companion executable; yt-dlp is an optional external backend.
 
 ### Playback
 
@@ -217,7 +217,7 @@ All playback and navigation keys are configurable via `Ctrl-S` → Accelerators,
 | `q` | Quit |
 | `?` | Shortcuts reference panel |
 | `Ctrl-S` | In-app settings |
-| `Ctrl-B` | Cycle backend: ytcui-dl → ytcui-we → yt-dlp |
+| `Ctrl-B` | Cycle backend: ytcui-dl → yt-dlp → ytcui-we |
 | `Ctrl-Q` | Open / close the queue |
 | `Ctrl-T` | Sleep timer |
 | `r` | Resolution selector |
@@ -332,7 +332,7 @@ Switch any time with `Ctrl-B` or **Ctrl-S → General**. No rebuild needed.
 | **ytcui-we** | C++ resolver with player-script and session support | Companion executable and a supported JavaScript runtime |
 | **yt-dlp** | External YouTube extractor | Install yt-dlp separately |
 
-ytcui-we resolves streams through its own executable, and mpv handles playback. The companion is built and installed alongside ytcui. Run `ytcui-we --check-runtime` to check its JavaScript runtime.
+With yt-dlp selected, searches go through yt-dlp as well; the other two search with ytcui-dl. ytcui-we resolves streams through its own executable, and mpv handles playback. The companion is built and installed alongside ytcui. Run `ytcui-we --check-runtime` to check its JavaScript runtime.
 
 Browser-cookie login is available from the action menu. YouTube changes can affect extraction; if a video fails, try another backend and keep yt-dlp up to date.
 
