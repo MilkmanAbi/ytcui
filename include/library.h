@@ -55,6 +55,8 @@ struct Playlist {
 class Library {
 public:
     std::string take_save_error() { auto error = save_error_; save_error_.clear(); return error; }
+    // Set when a file could not be read in full; its contents were copied.
+    std::string take_load_error() { auto error = load_error_; load_error_.clear(); return error; }
     void load() {
         ensure_dir();
         load_bookmarks(data_dir() + "/library.json");
@@ -308,6 +310,27 @@ public:
 
 private:
     mutable std::string save_error_;
+    std::string load_error_;
+
+    // Parse a JSON array file, handing each entry to add(). A bad entry is
+    // skipped rather than taking the rest with it, and the file is copied
+    // before a later save can drop what was not understood.
+    template <class F>
+    void load_list(const std::string& path, F&& add) {
+        std::ifstream f(path);
+        if (!f.is_open()) return;
+        bool intact = true;
+        try {
+            auto j = json::parse(f);
+            intact = j.is_array();
+            for (const auto& item : j) {
+                try { add(item); } catch (const json::exception&) { intact = false; }
+            }
+        } catch (const json::exception&) { intact = false; }
+        if (intact) return;
+        auto error = keep_unreadable(path);
+        if (load_error_.empty()) load_error_ = error;
+    }
     std::vector<BookmarkEntry> bookmarks_;
     std::vector<VideoEntry> history_;
     std::vector<Playlist> playlists_;
@@ -338,22 +361,17 @@ private:
     // ─── Load/Save ──────────────────────────────────────────────────────────────
 
     void load_bookmarks(const std::string& path) {
-        std::ifstream f(path);
-        if (!f.is_open()) return;
-        try {
-            auto j = json::parse(f);
-            bookmarks_.clear();
-            for (const auto& item : j) {
-                BookmarkEntry e;
-                e.id = item.value("id", "");
-                e.title = item.value("title", "");
-                e.channel = item.value("channel", "");
-                e.channel_id = item.value("channel_id", "");
-                e.type = item.value("type", "video");
-                e.timestamp = item.value("timestamp", 0LL);
-                if (!e.id.empty()) bookmarks_.push_back(e);
-            }
-        } catch (...) {}
+        bookmarks_.clear();
+        load_list(path, [&](const json& item) {
+            BookmarkEntry e;
+            e.id = item.value("id", "");
+            e.title = item.value("title", "");
+            e.channel = item.value("channel", "");
+            e.channel_id = item.value("channel_id", "");
+            e.type = item.value("type", "video");
+            e.timestamp = item.value("timestamp", 0LL);
+            if (!e.id.empty()) bookmarks_.push_back(e);
+        });
     }
 
     void save_bookmarks(const std::string& path) const {
@@ -363,27 +381,22 @@ private:
                          {"channel_id", e.channel_id}, {"type", e.type},
                          {"timestamp", e.timestamp}});
         }
-        atomic_write(path, j.dump(2), &save_error_);
+        atomic_write(path, j.dump(2, ' ', false, json::error_handler_t::replace), &save_error_);
     }
 
     void load_history(const std::string& path) {
-        std::ifstream f(path);
-        if (!f.is_open()) return;
-        try {
-            auto j = json::parse(f);
-            history_.clear();
-            for (const auto& item : j) {
-                VideoEntry v;
-                v.id = item.value("id", "");
-                v.title = item.value("title", "");
-                v.channel = item.value("channel", "");
-                v.channel_id = item.value("channel_id", "");
-                v.thumbnail_url = item.value("thumbnail_url", "");
-                v.duration_seconds = item.value("duration_seconds", 0);
-                v.timestamp = item.value("timestamp", 0LL);
-                if (!v.id.empty()) history_.push_back(v);
-            }
-        } catch (...) {}
+        history_.clear();
+        load_list(path, [&](const json& item) {
+            VideoEntry v;
+            v.id = item.value("id", "");
+            v.title = item.value("title", "");
+            v.channel = item.value("channel", "");
+            v.channel_id = item.value("channel_id", "");
+            v.thumbnail_url = item.value("thumbnail_url", "");
+            v.duration_seconds = item.value("duration_seconds", 0);
+            v.timestamp = item.value("timestamp", 0LL);
+            if (!v.id.empty()) history_.push_back(v);
+        });
     }
 
     void save_history(const std::string& path) const {
@@ -393,39 +406,34 @@ private:
                          {"channel_id", v.channel_id}, {"thumbnail_url", v.thumbnail_url},
                          {"duration_seconds", v.duration_seconds}, {"timestamp", v.timestamp}});
         }
-        atomic_write(path, j.dump(2), &save_error_);
+        atomic_write(path, j.dump(2, ' ', false, json::error_handler_t::replace), &save_error_);
     }
 
     void load_playlists(const std::string& path) {
-        std::ifstream f(path);
-        if (!f.is_open()) return;
-        try {
-            auto j = json::parse(f);
-            playlists_.clear();
-            for (const auto& item : j) {
-                Playlist pl;
-                pl.id = item.value("id", "");
-                pl.name = item.value("name", "");
-                pl.created_at = item.value("created_at", 0LL);
-                pl.updated_at = item.value("updated_at", 0LL);
-                pl.color_tag  = item.value("color_tag", -1);
-                
-                if (item.contains("videos") && item["videos"].is_array()) {
-                    for (const auto& vi : item["videos"]) {
-                        VideoEntry v;
-                        v.id = vi.value("id", "");
-                        v.title = vi.value("title", "");
-                        v.channel = vi.value("channel", "");
-                        v.channel_id = vi.value("channel_id", "");
-                        v.thumbnail_url = vi.value("thumbnail_url", "");
-                        v.duration_seconds = vi.value("duration_seconds", 0);
-                        v.timestamp = vi.value("timestamp", 0LL);
-                        if (!v.id.empty()) pl.videos.push_back(v);
-                    }
+        playlists_.clear();
+        load_list(path, [&](const json& item) {
+            Playlist pl;
+            pl.id = item.value("id", "");
+            pl.name = item.value("name", "");
+            pl.created_at = item.value("created_at", 0LL);
+            pl.updated_at = item.value("updated_at", 0LL);
+            pl.color_tag  = item.value("color_tag", -1);
+            
+            if (item.contains("videos") && item["videos"].is_array()) {
+                for (const auto& vi : item["videos"]) {
+                    VideoEntry v;
+                    v.id = vi.value("id", "");
+                    v.title = vi.value("title", "");
+                    v.channel = vi.value("channel", "");
+                    v.channel_id = vi.value("channel_id", "");
+                    v.thumbnail_url = vi.value("thumbnail_url", "");
+                    v.duration_seconds = vi.value("duration_seconds", 0);
+                    v.timestamp = vi.value("timestamp", 0LL);
+                    if (!v.id.empty()) pl.videos.push_back(v);
                 }
-                if (!pl.id.empty()) playlists_.push_back(pl);
             }
-        } catch (...) {}
+            if (!pl.id.empty()) playlists_.push_back(pl);
+        });
     }
 
     void save_playlists(const std::string& path) const {
@@ -441,7 +449,7 @@ private:
                          {"created_at", pl.created_at}, {"updated_at", pl.updated_at},
                          {"color_tag", pl.color_tag}});
         }
-        atomic_write(path, j.dump(2), &save_error_);
+        atomic_write(path, j.dump(2, ' ', false, json::error_handler_t::replace), &save_error_);
     }
 };
 

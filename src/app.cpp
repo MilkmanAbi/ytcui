@@ -13,6 +13,7 @@
 #include <ctime>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -93,6 +94,7 @@ App::App(Theme theme, SbFetch fetch) : sb_fetch_(std::move(fetch)) {
         // CLI flag wins — store it back into config so resolve_colors() uses it
         state_.theme = theme;
         config_.theme_name = theme_to_string(theme);
+        config_.grayscale = (theme == Theme::Grayscale);
     } else if (config_.theme_name != "default") {
         state_.theme = config_.get_theme();
     } else {
@@ -469,6 +471,8 @@ int App::run() {
         tick_sponsorblock();
         auto save_error = library_.take_save_error();
         if (!save_error.empty()) state_.status_message = "Save failed: " + save_error;
+        for (const auto& damaged : {std::exchange(config_.load_error, {}), library_.take_load_error()})
+            if (!damaged.empty()) state_.status_message = damaged;
         state_.timer_status = timer_.active() ? timer_.describe() : "";
 
         // Poll background download (non-blocking): notify when it finishes.
@@ -1492,6 +1496,7 @@ void App::copy_to_clipboard(const std::string& text) {
 
 void App::apply_theme_live(const std::string& theme_name) {
     config_.theme_name = theme_name;
+    config_.grayscale  = (theme_name == "grayscale");   // or it would win over the theme
     state_.theme       = config_.get_theme();
     state_.grayscale   = (state_.theme == Theme::Grayscale);
     // Recompute the palette; the next render() calls setup_colors() with it.

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <ctime>
+#include <filesystem>
 #include <sys/stat.h>
 
 namespace ytui {
@@ -21,7 +22,8 @@ public:
 
         // ── Main debug log (always ~/.cache/ytcui/debug.log) ──────────────
         std::string dir = get_log_dir();
-        mkdir(dir.c_str(), 0755);
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
         std::string debug_path = dir + "/debug.log";
         file_ = fopen(debug_path.c_str(), "a");
 

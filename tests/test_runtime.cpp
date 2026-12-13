@@ -51,6 +51,42 @@ int main() {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     std::ifstream after_file(path); std::string after((std::istreambuf_iterator<char>(after_file)), {});
     CHECK(before == after); CHECK(nlohmann::json::parse(after).size() == 1);
+
+    // A damaged file is copied before anything can overwrite it.
+    auto slurp = [](const std::string& p) { std::ifstream f(p); return std::string((std::istreambuf_iterator<char>(f)), {}); };
+    auto spit = [](const std::string& p, const std::string& text) { std::ofstream(p) << text; };
+    const std::string cut = after.substr(0, after.size() - 20);
+    spit(path, cut);
+    ytui::Library damaged; damaged.load();
+    CHECK(damaged.take_load_error().find("library.json is damaged") == 0);
+    damaged.toggle_bookmark("new", "title", "c", "c");
+    CHECK(slurp(path + ".broken") == cut);
+    // One bad entry does not take the good ones with it.
+    const std::string mixed = R"([{"id":"a","title":"A"},{"id":7},"junk",{"id":"b","title":"B"}])";
+    spit(path, mixed);
+    ytui::Library partial; partial.load();
+    CHECK_EQ((int)partial.saved_videos().size(), 2);
+    CHECK(!partial.take_load_error().empty() && slurp(path + ".broken") == mixed);
+    spit(path, "[]");
+    ytui::Library fine; fine.load();
+    CHECK(fine.take_load_error().empty());
+    // Invalid UTF-8 must not throw out of a save.
+    fine.toggle_bookmark("bad", "caf\xe9 \xed\xa0\x80", "c", "c");
+    CHECK(fine.take_save_error().empty() && nlohmann::json::accept(slurp(path)));
+
+    const std::string conf = ytui::Config::config_dir() + "/config.json", dots = dir + "/dots.json";
+    std::filesystem::remove(conf);
+    spit(dots, "{ \"theme\": \"nord\", // comment\n \"max_results\": 33 }");
+    std::filesystem::create_symlink(dots, conf);
+    ytui::Config linked; linked.load();
+    CHECK(linked.load_error.empty() && linked.theme_name == "nord" && linked.max_results == 33);
+    linked.max_results = 34; linked.save();
+    CHECK(std::filesystem::is_symlink(conf));
+    CHECK(slurp(dots).find("\"max_results\": 34") != std::string::npos);
+    spit(dots, "{ \"theme\": \"nord\", }");
+    ytui::Config typo; typo.load();
+    CHECK(!typo.load_error.empty()); typo.save();
+    CHECK(slurp(conf + ".broken") == "{ \"theme\": \"nord\", }");
     std::string bin = dir + "/bin"; std::filesystem::create_directories(bin);
     std::string marker = std::string(directory) + "/injection-marker";
     // A curl that fails for "maxres" urls, stalls for "slow" ones, and otherwise

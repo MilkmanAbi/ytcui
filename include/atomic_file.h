@@ -9,9 +9,28 @@
 #include <unistd.h>
 
 namespace ytui {
+// Keep a copy of a file we could not read, because the next save replaces it.
+// Returns what to tell the user, or "" for an empty or missing file.
+inline std::string keep_unreadable(const std::string& path) {
+    std::error_code ec;
+    if (std::filesystem::file_size(path, ec) == 0 || ec) return {};
+    const std::string copy = path + ".broken";
+    std::filesystem::copy_file(path, copy, std::filesystem::copy_options::overwrite_existing, ec);
+    const std::string name = std::filesystem::path(path).filename().string();
+    return ec ? name + " is damaged and could not be copied"
+              : name + " is damaged, kept a copy as " + name + ".broken";
+}
+
 // Replace only after a complete, durable write in the destination directory.
-inline bool atomic_write(const std::string& path, const std::string& data,
+// A symlink stays a symlink: the file it points to is the one replaced.
+inline bool atomic_write(const std::string& target, const std::string& data,
                          std::string* error = nullptr) {
+    std::error_code ec;
+    std::string path = target;
+    if (std::filesystem::is_symlink(target, ec)) {
+        auto real = std::filesystem::weakly_canonical(target, ec);
+        if (!ec) path = real.string();
+    }
     std::vector<char> temp(path.begin(), path.end());
     const std::string suffix = ".tmp.XXXXXX";
     temp.insert(temp.end(), suffix.begin(), suffix.end());

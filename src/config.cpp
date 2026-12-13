@@ -88,7 +88,8 @@ void Config::load() {
     std::ifstream f(path);
     if (!f.is_open()) return;
     try {
-        auto j = json::parse(f);
+        // Comments are allowed, since people edit this by hand.
+        auto j = json::parse(f, nullptr, true, true);
 
         if (j.contains("max_results") && j["max_results"].is_number())
             set_max_results(j["max_results"].get<int>());
@@ -188,7 +189,9 @@ void Config::load() {
             bind("more_results", keys.more_results);
             bind("timer", keys.timer);
         }
-    } catch (...) {}
+    } catch (...) {
+        load_error = keep_unreadable(path);
+    }
 }
 
 void Config::save() {
@@ -264,7 +267,7 @@ void Config::save() {
         j["keys"] = keys_obj;
     }
 
-    atomic_write(path, j.dump(2));
+    atomic_write(path, j.dump(2, ' ', false, json::error_handler_t::replace));
 }
 
 } // namespace ytui
