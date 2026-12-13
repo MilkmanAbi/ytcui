@@ -65,7 +65,7 @@ private:
     std::string last_status_;
     std::chrono::steady_clock::time_point status_changed_{};
 
-    pid_t download_pid_ = -1;   // PID of in-progress background download, or -1
+    std::vector<pid_t> downloads_;   // background downloads still running
 
     void build_actions();
     void build_playlist_actions();
@@ -83,7 +83,9 @@ private:
     // authoritative=true once ncurses has reported the real colour count.
     void apply_capability_overrides(bool authoritative);
     void show_browser_picker();
-    void show_playlist_picker();
+    void show_playlist_picker(const Video& v);
+    void search_for(const std::string& query);
+    Video pick_video_;             // what "Add to playlist" is adding
     void enter_playlist(const std::string& playlist_id);
     void refresh_playlist_names();
     void apply_sort_filter();

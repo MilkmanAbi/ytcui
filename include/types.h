@@ -194,8 +194,26 @@ struct AppState {
 
     int save_prompt_idx = 0;
 
+    // Popups hand focus back to wherever they were opened from.
+    Panel popup_return = Panel::Search;
+    void open_popup(Panel p) {
+        if (!in_popup()) popup_return = focus;
+        focus = p;
+    }
+    void close_popup() {
+        focus = popup_return;
+        if (focus == Panel::Results && results.empty()) focus = Panel::Search;
+    }
+    bool in_popup() const {
+        return focus == Panel::PlaylistPick || focus == Panel::NewPlaylist ||
+               focus == Panel::Shortcuts || focus == Panel::TimerPrompt ||
+               focus == Panel::QueueView || focus == Panel::ResMenu;
+    }
+
     // ── Home panel (History/Feed/Library) navigation ─────────────────────────
     int home_selected_idx = 0;    // selected row in the active home tab
+    int home_scroll = 0;
+    int home_channel_idx = 0;     // clicked subscription
     std::string home_search_query; // title queued for search from home panel
 
     // ── Playlist state ───────────────────────────────────────────────────────
@@ -209,6 +227,7 @@ struct AppState {
     // Playlist picker popup
     std::vector<std::string> playlist_names;  // "Create new…" + existing names
     int playlist_pick_idx = 0;
+    bool new_playlist_for_video = false;      // opened from "Add to playlist"
     std::string new_playlist_name;  // being typed in NewPlaylist dialog
 
     // ── Streamlined mode (auto-engaged on very narrow terminals) ─────────────

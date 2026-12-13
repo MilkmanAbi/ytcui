@@ -228,6 +228,12 @@ add_test(NAME test_playback COMMAND test_playback)
 set_tests_properties(test_playback PROPERTIES TIMEOUT 120)
 add_test(NAME installed_bundle COMMAND ${CMAKE_COMMAND} "-DBUILD_DIR=${CMAKE_BINARY_DIR}" -P ${CMAKE_SOURCE_DIR}/tests/installed_bundle.cmake)
 
+add_executable(test_input tests/test_input.cpp src/input.cpp src/config.cpp src/termcaps.cpp ${CORE_SRCS} ${QRCODEGEN_SRCS})
+target_include_directories(test_input PRIVATE ${YTCUI_INCLUDE_DIRS})
+target_compile_definitions(test_input PRIVATE YTUI_VERSION="${YTCUI_VERSION_STR}" YTCUI_VERSION="${YTCUI_VERSION_STR}")
+target_link_libraries(test_input PRIVATE ${CORE_TEST_LIBS} ${CURSES_LIBRARIES})
+add_test(NAME test_input COMMAND test_input)
+
 add_executable(test_tui tests/test_tui.cpp src/tui.cpp src/termcaps.cpp src/input.cpp src/config.cpp ${CORE_SRCS} ${QRCODEGEN_SRCS})
 target_include_directories(test_tui PRIVATE ${YTCUI_INCLUDE_DIRS})
 target_compile_definitions(test_tui PRIVATE YTUI_VERSION="${YTCUI_VERSION_STR}" YTCUI_VERSION="${YTCUI_VERSION_STR}")

@@ -36,6 +36,9 @@ public:
             }
         }
 
+        // On macOS browsers are not on PATH, but their profiles are findable.
+        for (const auto& profile : ytfast::browser::discover()) found.push_back(profile.browser);
+
         std::sort(found.begin(), found.end());
         found.erase(std::unique(found.begin(), found.end()), found.end());
 

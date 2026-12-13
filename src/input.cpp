@@ -1,5 +1,6 @@
 #include "input.h"
 #include "core/text.h"
+#include "home_layout.h"
 #include "termcaps.h"
 #include <algorithm>
 #include <wchar.h>
@@ -224,7 +225,7 @@ bool InputHandler::handle(int ch, AppState& state) {
     if (ch == KEY_RESIZE) return false;
     if (state.focus == Panel::Shortcuts) {
         if (ch == KEY_MOUSE) { MEVENT event; getmouse(&event); }
-        else { state.show_shortcuts = false; state.focus = state.results.empty() ? Panel::Search : Panel::Results; }
+        else { state.show_shortcuts = false; state.close_popup(); }
         return false;
     }
     if (state.focus == Panel::SortMenu) { handle_sort_menu(ch, state); return false; }
@@ -277,7 +278,7 @@ bool InputHandler::handle(int ch, AppState& state) {
         }
         if (ch == 27) {  // Esc — close
             state.show_res_menu = false;
-            state.focus = Panel::Results;
+            state.close_popup();
         } else if (ch == kb().scroll_down || ch == KEY_DOWN) {
             if (state.res_sel + 1 < (int)state.res_labels.size())
                 state.res_sel++;
@@ -289,7 +290,7 @@ bool InputHandler::handle(int ch, AppState& state) {
                          ? state.res_heights[state.res_sel] : 0;
             state.pending_res_height = height;
             state.show_res_menu = false;
-            state.focus = Panel::Results;
+            state.close_popup();
         }
         return false;
     }
@@ -317,6 +318,8 @@ bool InputHandler::handle(int ch, AppState& state) {
             else if (state.focus == Panel::PlaylistList)   { if (state.selected_playlist > 0) state.selected_playlist--; }
             else if (state.focus == Panel::PlaylistView)   { if (state.playlist_video_idx > 0) state.playlist_video_idx--; }
             else if (state.focus == Panel::PlaylistActions){ if (state.selected_action > 0) state.selected_action--; }
+            else if (state.active_tab == Tab::Playlists)   state.selected_playlist = std::max(0, state.selected_playlist - 1);
+            else if (state.active_tab != Tab::Results)     { state.home_selected_idx = std::max(0, state.home_selected_idx - 1); state.focus = Panel::Tabs; }
             else scroll_results(-1);
             return false;
         }
@@ -326,6 +329,8 @@ bool InputHandler::handle(int ch, AppState& state) {
             else if (state.focus == Panel::PlaylistList)   { if (state.selected_playlist < (int)state.playlist_names.size() - 2) state.selected_playlist++; }
             else if (state.focus == Panel::PlaylistView)   { if (state.playlist_video_count > 0 && state.playlist_video_idx < state.playlist_video_count - 1) state.playlist_video_idx++; }
             else if (state.focus == Panel::PlaylistActions){ if (state.selected_action < (int)state.actions.size()-1) state.selected_action++; }
+            else if (state.active_tab == Tab::Playlists)   state.selected_playlist = std::max(0, state.selected_playlist + 1);
+            else if (state.active_tab != Tab::Results)     { state.home_selected_idx = std::max(0, state.home_selected_idx + 1); state.focus = Panel::Tabs; }
             else scroll_results(+1);
             return false;
         }
@@ -386,8 +391,9 @@ bool InputHandler::handle(int ch, AppState& state) {
         // fixes the case where the user switched tabs via keyboard (focus stays
         // on Search/Results) but then tries to click a playlist row.
         if (state.active_tab == Tab::Playlists && state.current_playlist_id.empty()) {
-            int row_idx = my - start_y - 3; // 3 header rows before first playlist
-            if (row_idx >= 0) {
+            const HomeLayout home = home_layout(state);
+            int row_idx = my - home.first_row;
+            if (row_idx >= 0 && row_idx < home.rows) {
                 // playlist_names[0] is always "Create new playlist"; actual
                 // playlists are at indices 1..size-1, so valid playlist indices
                 // are 0..size-2.
@@ -405,26 +411,32 @@ bool InputHandler::handle(int ch, AppState& state) {
             return false;
         }
 
-        // Playlist view (video list inside a playlist)
-        if (state.focus == Panel::PlaylistView || state.focus == Panel::PlaylistActions) {
-            int lw = state.term_w * 60 / 100;
-            if (lw < 20) lw = 20;
+        // A playlist's action menu: info on the left, actions on the right.
+        if (state.focus == Panel::PlaylistActions) {
+            int lw = std::max(15, state.term_w * 30 / 100);
             if (mx < lw) {
-                int vid_idx = (my - start_y - 2) + state.playlist_video_scroll;
-                if (vid_idx >= 0) {
-                    // A click both selects the row AND opens its actions in
-                    // one step (matching what Enter does on an already-
-                    // selected row) — requiring a second click on the same
-                    // row to "confirm" a selection the mouse just made is
-                    // exactly the double-click-required feel reported as a
-                    // bug; a single click choosing an item should act on it.
-                    state.playlist_video_idx = vid_idx;
-                    state.focus = Panel::PlaylistActions;
-                    state.actions_visible = true;
-                    state.selected_action = 0;
-                }
+                state.focus = Panel::PlaylistView;
+                state.actions_visible = false;
             } else {
+                int idx = my - start_y - 1 + first_action(state);
+                if (idx >= 0 && idx < (int)state.actions.size()) {
+                    state.selected_action = idx;
+                    state.status_message = "__PLAYLIST_ACTION__";
+                }
+            }
+            return false;
+        }
+
+        // Playlist view (video list inside a playlist). One click selects the
+        // row and opens its actions, like Enter does.
+        if (state.focus == Panel::PlaylistView) {
+            int lw = std::max(20, state.term_w * 60 / 100);
+            int vid_idx = (my - start_y - 2) + state.playlist_video_scroll;
+            if (mx < lw && my >= start_y + 2 && vid_idx < state.playlist_video_count) {
+                state.playlist_video_idx = vid_idx;
                 state.focus = Panel::PlaylistActions;
+                state.actions_visible = true;
+                state.selected_action = 0;
             }
             return false;
         }
@@ -435,25 +447,23 @@ bool InputHandler::handle(int ch, AppState& state) {
         if (state.active_tab == Tab::History ||
             state.active_tab == Tab::Feed    ||
             state.active_tab == Tab::Library) {
-            // History: rows start at sy+3 (header at sy+1, column labels at sy+2)
-            // Feed left panel: rows start at sy+2 (pairs: title + channel, 2 rows each)
-            // Library left/right panels: single row items starting at sy+2
-            // We use a simple heuristic: any click on a content row >= sy+2 picks an item.
-            int lw = state.term_w * 60 / 100; // left panel width for split views
-            bool is_right = (mx >= lw) && (state.active_tab == Tab::Feed || state.active_tab == Tab::Library);
+            const HomeLayout home = home_layout(state);
+            const int line = my - home.first_row;
+            if (line < 0) return false;
 
-            if (!is_right) {
-                // Left panel or full-width (History)
-                int first_row = (state.active_tab == Tab::History) ? start_y + 3 : start_y + 2;
-                if (my >= first_row) {
-                    int raw_idx = my - first_row;
-                    // Feed uses 2-row-per-item layout
-                    int item_idx = (state.active_tab == Tab::Feed) ? raw_idx / 2 : raw_idx;
-                    state.home_selected_idx = item_idx;
-                    state.focus = Panel::Tabs; // keeps keyboard on this tab
-                    state.status_message = "__HOME_SEARCH__";
-                }
+            // Subscriptions, one per line: left in the Library, right in the Feed.
+            const bool right = mx >= home.split;
+            if ((state.active_tab == Tab::Library && !right) ||
+                (state.active_tab == Tab::Feed && right)) {
+                state.home_channel_idx = line;
+                state.status_message = "__HOME_CHANNEL__";
+                return false;
             }
+            const int row = line / home.row_height;
+            if (row >= home.rows) return false;
+            state.home_selected_idx = row + state.home_scroll;
+            state.focus = Panel::Tabs; // keeps keyboard on this tab
+            state.status_message = "__HOME_SEARCH__";
             return false;
         }
 
@@ -467,7 +477,7 @@ bool InputHandler::handle(int ch, AppState& state) {
                 state.focus = Panel::Results;
                 state.actions_visible = false;
             } else {
-                int action_idx = my - start_y - 1;
+                int action_idx = my - start_y - 1 + first_action(state);
                 if (action_idx >= 0 && action_idx < (int)state.actions.size()) {
                     state.selected_action = action_idx;
                     state.focus = Panel::Actions;
@@ -499,50 +509,6 @@ bool InputHandler::handle(int ch, AppState& state) {
         return false;
     }
 
-    // ── Popups (intercept before global keys) ────────────────────────────────
-    if (state.focus == Panel::Shortcuts) {
-        state.show_shortcuts = false;
-        // Return focus to wherever makes sense
-        if (!state.results.empty()) state.focus = Panel::Results;
-        else state.focus = Panel::Search;
-        return false;
-    }
-    if (state.focus == Panel::BrowserPick)    { handle_browser_pick(ch, state);    return false; }
-    if (state.focus == Panel::SortMenu)       { handle_sort_menu(ch, state);       return false; }
-    if (state.focus == Panel::SavePrompt)     { handle_save_prompt(ch, state);     return false; }
-    if (state.focus == Panel::PlaylistPick)   { handle_playlist_pick(ch, state);   return false; }
-    if (state.focus == Panel::NewPlaylist)    { handle_new_playlist(ch, state);    return false; }
-    if (state.focus == Panel::PlaylistView)   { handle_playlist_view(ch, state);   return false; }
-    if (state.focus == Panel::PlaylistActions){ handle_playlist_actions(ch, state); return false; }
-    if (state.focus == Panel::PlaylistList)   { handle_playlist_list(ch, state);   return false; }
-    if (state.focus == Panel::TimerPrompt)    { handle_timer_prompt(ch, state);    return false; }
-    if (state.focus == Panel::QueueView)      { handle_queue_view(ch, state);      return false; }
-    if (state.focus == Panel::ResMenu) {
-        if (ch == 27) {
-            state.show_res_menu = false;
-            state.focus = Panel::Results;
-        } else if (ch == kb().scroll_down || ch == KEY_DOWN) {
-            if (state.res_sel + 1 < (int)state.res_labels.size())
-                state.res_sel++;
-        } else if (ch == kb().scroll_up || ch == KEY_UP) {
-            if (state.res_sel > 0)
-                state.res_sel--;
-        } else if (ch == '\n' || ch == '\r' || ch == kb().select) {
-            int height = state.res_sel < (int)state.res_heights.size()
-                         ? state.res_heights[state.res_sel] : 0;
-            state.pending_res_height = height;
-            state.show_res_menu = false;
-            state.focus = Panel::Results;
-        }
-        return false;
-    }
-    if (state.focus == Panel::ShareMenu) {
-        // any key dismisses the share menu
-        state.show_share = false;
-        state.focus = Panel::Results;
-        return false;
-    }
-
     // ── Global keys (configurable via Ctrl-S settings) ───────────────────────
     // These honour the live keybindings so rebinds actually take effect. They
     // run before the per-panel switch below, so a configured key wins over the
@@ -571,9 +537,8 @@ bool InputHandler::handle(int ch, AppState& state) {
         return false;
     }
     if (!in_search && ch == '?') {
-        state.show_shortcuts = !state.show_shortcuts;
-        if (state.show_shortcuts)
-            state.focus = Panel::Shortcuts;
+        state.show_shortcuts = true;
+        state.open_popup(Panel::Shortcuts);
         return false;
     }
     // 'r': open resolution selector (only when ytcui-dl backend has resolved a video)
@@ -583,13 +548,8 @@ bool InputHandler::handle(int ch, AppState& state) {
     }
     // Ctrl-Q: toggle queue view
     if (!in_search && ch == 0x11) {
-        if (state.show_queue) {
-            state.show_queue = false;
-            state.focus = state.results.empty() ? Panel::Search : Panel::Results;
-        } else {
-            state.show_queue = true;
-            state.focus = Panel::QueueView;
-        }
+        state.show_queue = true;
+        state.open_popup(Panel::QueueView);
         return false;
     }
     if (!in_search && ch == k.quit) {
@@ -645,9 +605,7 @@ bool InputHandler::handle(int ch, AppState& state) {
                 state.actions_visible = false;
                 break;
             case Panel::PlaylistView:
-                state.focus = Panel::Tabs;
-                state.active_tab = Tab::Playlists;
-                state.current_playlist_id.clear();
+                state.focus = Panel::PlaylistList;
                 break;
             case Panel::PlaylistList:
                 // Go up to the tab bar, NOT Search — the Playlists tab stays
@@ -665,7 +623,16 @@ bool InputHandler::handle(int ch, AppState& state) {
         return false;
     }
 
+    // Rebound scroll keys work in every list; j, k and the arrows always do.
+    if (!in_search) {
+        if      (ch == k.scroll_down) ch = KEY_DOWN;
+        else if (ch == k.scroll_up)   ch = KEY_UP;
+    }
+
     switch (state.focus) {
+        case Panel::PlaylistList:    handle_playlist_list(ch, state);    return false;
+        case Panel::PlaylistView:    handle_playlist_view(ch, state);    return false;
+        case Panel::PlaylistActions: handle_playlist_actions(ch, state); return false;
         case Panel::Search:  return handle_search_input(ch, state);
         case Panel::Tabs:    handle_tabs_input(ch, state);    return false;
         case Panel::Results: handle_results_input(ch, state); return false;
@@ -889,6 +856,12 @@ void InputHandler::handle_playlist_list(int ch, AppState& state) {
     // playlist_names[0] is "Create new playlist"; actual playlists are 1..size-1.
     // Valid selected_playlist range: 0 .. playlist_names.size()-2.
     int n_pl = std::max(0, (int)state.playlist_names.size() - 1);
+    if (ch == kb().new_playlist) {
+        state.new_playlist_name.clear();
+        state.new_playlist_for_video = false;
+        state.open_popup(Panel::NewPlaylist);
+        return;
+    }
     switch (ch) {
         case 'j': case KEY_DOWN:
             if (state.selected_playlist < n_pl - 1)
@@ -899,19 +872,10 @@ void InputHandler::handle_playlist_list(int ch, AppState& state) {
             else state.focus = Panel::Tabs;
             break;
         case 'h': case KEY_LEFT:
-            // Go up to tab bar (Escape is handled globally before reaching here,
-            // but h/left-arrow are not, so we need them here too).
             state.focus = Panel::Tabs;
             break;
         case '\n': case KEY_ENTER: case 'l': case KEY_RIGHT:
             state.status_message = "__OPEN_PLAYLIST__";
-            break;
-        case 'n':
-            state.new_playlist_name.clear();
-            state.focus = Panel::NewPlaylist;
-            break;
-        case '/':
-            state.focus = Panel::Search;
             break;
         case 'c':
             state.status_message = "__PLAYLIST_TAG__";
@@ -932,17 +896,13 @@ void InputHandler::handle_playlist_view(int ch, AppState& state) {
             else state.focus = Panel::Tabs;
             break;
         case '\n': case KEY_ENTER: case 'l': case KEY_RIGHT:
+            if (state.playlist_video_count == 0) break;
             state.actions_visible = true;
             state.focus = Panel::PlaylistActions;
             state.selected_action = 0;
             break;
-        case 'h': case KEY_LEFT: case 27:
-            state.focus = Panel::Tabs;
-            state.active_tab = Tab::Playlists;
-            state.current_playlist_id.clear();
-            break;
-        case '/':
-            state.focus = Panel::Search;
+        case 'h': case KEY_LEFT:
+            state.focus = Panel::PlaylistList;
             break;
     }
 }
@@ -978,7 +938,7 @@ void InputHandler::handle_playlist_pick(int ch, AppState& state) {
         case 'k': case KEY_UP:   if (state.playlist_pick_idx > 0) state.playlist_pick_idx--;          break;
         case '\n': case KEY_ENTER: state.status_message = "__PLAYLIST_PICKED__"; break;
         case 27:
-            state.focus = Panel::Actions;
+            state.close_popup();
             break;
     }
 }
@@ -996,13 +956,7 @@ void InputHandler::handle_new_playlist(int ch, AppState& state) {
             break;
         case 27:
             state.new_playlist_name.clear();
-            // Return to wherever we came from
-            if (!state.current_playlist_id.empty())
-                state.focus = Panel::PlaylistView;
-            else if (state.active_tab == Tab::Playlists)
-                state.focus = Panel::PlaylistList;
-            else
-                state.focus = Panel::Actions;
+            state.close_popup();
             break;
         default:
             if (ch >= 32 && ch < 127 && state.new_playlist_name.size() < 60)
@@ -1021,11 +975,11 @@ void InputHandler::handle_timer_prompt(int ch, AppState& state) {
         case '\n': case KEY_ENTER:
             state.status_message = "__APPLY_TIMER__";
             state.show_timer_prompt = false;
-            state.focus = Panel::Results;
+            state.close_popup();
             break;
         case 27:
             state.show_timer_prompt = false;
-            state.focus = Panel::Results;
+            state.close_popup();
             break;
         default:
             if (ch >= 32 && ch < 127 && state.timer_prompt_input.size() < 16)
@@ -1059,7 +1013,7 @@ void InputHandler::handle_queue_view(int ch, AppState& state) {
             break;
         case 27: case 'q': case 0x11:  // Esc, q, or Ctrl-Q
             state.show_queue = false;
-            state.focus = state.results.empty() ? Panel::Search : Panel::Results;
+            state.close_popup();
             break;
         default:
             break;

@@ -1,4 +1,5 @@
 #include "tui.h"
+#include "home_layout.h"
 #include "thumbs.h"
 #include "theme.h"
 #include "termcaps.h"
@@ -601,9 +602,9 @@ void TUI::draw_tabs(const AppState& state) {
 void TUI::draw_home_panels(const AppState& state, const Library* lib) {
     int sy = 6, ey = state.term_h - (state.show_status_bar ? 4 : 1), ah = ey - sy;
     if (ah < 3 || state.term_w < 4) return;
-    int lw = std::max(10, state.term_w * 50 / 100);
+    const HomeLayout home = home_layout(state);
+    int lw = home.split;
     int rw = state.term_w - lw;
-    if (rw < 4) { lw = state.term_w - 4; rw = 4; }
 
     if (!lib) {
         draw_box(sy, 0, ah + 1, lw, Color::BG);
@@ -649,12 +650,14 @@ void TUI::draw_home_panels(const AppState& state, const Library* lib) {
             if (sy + 3 < ey) { attron(COLOR_PAIR(Color::BG) | A_DIM); print_at(sy + 3, lw + 3, "%s", utf8_truncate("No saved videos yet :3", rw - 6).c_str()); attroff(COLOR_PAIR(Color::BG) | A_DIM); }
             if (sy + 4 < ey) { attron(COLOR_PAIR(Color::BG) | A_DIM); print_at(sy + 4, lw + 3, "%s", utf8_truncate("Bookmark from action menu!", rw - 6).c_str()); attroff(COLOR_PAIR(Color::BG) | A_DIM); }
         } else {
-            for (int i = 0; i < (int)vids.size() && i < max_items; i++) {
-                int row = sy + 2 + i;
-                if (row >= ey) break;
-                attron(COLOR_PAIR(Color::TITLE));
-                print_at(row, lw + 3, "%s", utf8_truncate(vids[i].title, rw - 5).c_str());
-                attroff(COLOR_PAIR(Color::TITLE));
+            for (int i = 0; i < home.rows && i + state.home_scroll < (int)vids.size(); i++) {
+                int idx = i + state.home_scroll, row = home.first_row + i;
+                bool sel = idx == state.home_selected_idx && state.focus == Panel::Tabs;
+                if (sel) paint_sel_bar(row, lw + 2, rw - 4);
+                auto attr = sel ? sel_attr() : COLOR_PAIR(Color::TITLE);
+                attron(attr);
+                print_at(row, lw + 3, "%s", utf8_truncate(vids[idx].title, rw - 6).c_str());
+                attroff(attr);
             }
         }
 
@@ -685,12 +688,12 @@ void TUI::draw_home_panels(const AppState& state, const Library* lib) {
                 attroff(COLOR_PAIR(Color::BG) | A_DIM);
             }
 
-            int count = std::min((int)hist.size(), max_items - 2);
-            for (int i = 0; i < count; i++) {
-                int idx = (int)hist.size() - 1 - i;
-                int row = sy + 3 + i;
-                if (row >= ey) break;
-                bool sel = (i == state.home_selected_idx) && (state.focus == Panel::Tabs);
+            for (int i = 0; i < home.rows; i++) {
+                int nth = i + state.home_scroll;   // newest first
+                int idx = (int)hist.size() - 1 - nth;
+                if (idx < 0) break;
+                int row = home.first_row + i;
+                bool sel = (nth == state.home_selected_idx) && (state.focus == Panel::Tabs);
                 if (sel) {
                     paint_sel_bar(row, 2, full_w + 1);
                     attron(sel_attr() | A_BOLD);
@@ -748,12 +751,12 @@ void TUI::draw_home_panels(const AppState& state, const Library* lib) {
             if (hist.empty()) {
                 if (sy + 3 < ey) { attron(COLOR_PAIR(Color::BG) | A_DIM); print_at(sy + 3, 3, "%s", utf8_truncate("Nothing played yet ('v')", lw - 6).c_str()); attroff(COLOR_PAIR(Color::BG) | A_DIM); }
             } else {
-                int count = std::min((int)hist.size(), max_items / 2);
-                for (int i = 0; i < count; i++) {
-                    int idx = (int)hist.size() - 1 - i;
-                    int row = sy + 2 + i * 2;
-                    if (row + 1 >= ey) break;
-                    bool sel = (i == state.home_selected_idx) && (state.focus == Panel::Tabs);
+                for (int i = 0; i < home.rows; i++) {
+                    int nth = i + state.home_scroll;
+                    int idx = (int)hist.size() - 1 - nth;
+                    if (idx < 0) break;
+                    int row = home.first_row + i * home.row_height;
+                    bool sel = (nth == state.home_selected_idx) && (state.focus == Panel::Tabs);
                     if (sel) {
                         attron(sel_attr());
                         print_at(row,     2, " %-*s ", lw - 5, utf8_truncate(hist[idx].title, lw - 7).c_str());
@@ -843,16 +846,16 @@ void TUI::draw_results_panel(const AppState& state) {
         while (tw < col.title) { title_col += ' '; tw++; }
 
         std::string row = marker + title_col;
-        if (col.show_channel() && !v.channel.empty()) {
-            row += ' ';
-            row += utf8_truncate(v.channel, col.channel);
+        if (col.show_channel()) {
+            std::string channel = utf8_truncate(v.channel, col.channel);
+            row += ' ' + channel + std::string(std::max(0, col.channel - utf8_display_width(channel)), ' ');
         }
         if (col.show_duration() && v.duration_seconds > 0) {
             int d = v.duration_seconds;
             char dbuf[16];
-            if (d >= 3600) snprintf(dbuf, sizeof(dbuf), " %d:%02d:%02d", d/3600, (d%3600)/60, d%60);
-            else           snprintf(dbuf, sizeof(dbuf), " %d:%02d", d/60, d%60);
-            row += dbuf;
+            if (d >= 3600) snprintf(dbuf, sizeof(dbuf), "%d:%02d:%02d", d/3600, (d%3600)/60, d%60);
+            else           snprintf(dbuf, sizeof(dbuf), "%d:%02d", d/60, d%60);
+            row += std::string(1 + std::max(0, col.duration - (int)strlen(dbuf)), ' ') + dbuf;
         }
 
         if (sel) {
@@ -892,8 +895,9 @@ void TUI::draw_actions_panel(const AppState& state) {
     int iy = sy + 1;
     int iw = std::max(0, rw - 2);
 
-    for (int i = 0; i < (int)state.actions.size() && i < ah - 1; i++) {
-        int y = iy + i;
+    const int first = first_action(state);
+    for (int i = first; i < (int)state.actions.size(); i++) {
+        int y = iy + i - first;
         if (y >= ey) break;
 
         bool sel = (i == state.selected_action);
@@ -1275,9 +1279,8 @@ void TUI::draw_playlists_tab(const AppState& state, const Library* lib) {
         attroff(COLOR_PAIR(Color::BG) | A_DIM);
     }
 
-    int max_items = std::max(0, ah - 3);
+    int max_items = home_layout(state).rows;
     int n = (int)pls.size();
-    // Clamp scroll
     int scroll = std::max(0, std::min(state.playlist_scroll, n - max_items));
 
     for (int i = 0; i < max_items && (i + scroll) < n; i++) {
@@ -1475,8 +1478,9 @@ void TUI::draw_playlist_actions_panel(const AppState& state, const Library* lib)
     bool f = (state.focus == Panel::PlaylistActions);
     draw_box(sy, lw, ah + 1, rw, f ? Color::BORDER : Color::BG);
     int iw2 = std::max(0, rw - 2);
-    for (int i = 0; i < (int)state.actions.size() && i < ah - 1; i++) {
-        int row = sy + 1 + i;
+    const int first = first_action(state);
+    for (int i = first; i < (int)state.actions.size(); i++) {
+        int row = sy + 1 + i - first;
         if (row >= ey) break;
         bool sel = (i == state.selected_action) && f;
         std::string lbl = utf8_truncate(state.actions[i].label, iw2 - 2);
@@ -1826,15 +1830,15 @@ void TUI::draw_shortcuts(const AppState& state) {
         // navigation
         {"j / Down",  "move down"},
         {"k / Up",    "move up"},
-        {"l / Right / Enter", "select / open actions"},
-        {"h / Left / Backspace", "back"},
+        {"Enter / l", "select / open actions"},
+        {"h / Left",  "back"},
         {"g",         "jump to top"},
         {"G",         "jump to bottom"},
-        {"Tab",       "cycle focus (search -> tabs -> results)"},
-        {"Escape",    "navigate outward / cancel"},
+        {"Tab",       "cycle focus"},
+        {"Escape",    "go back / cancel"},
         {"/",         "focus search"},
         // playback
-        {"Space / p",     "pause / resume (instant via mpv IPC)"},
+        {"Space / p",     "pause / resume"},
         {"+",         "volume up (+5%)"},
         {"-",         "volume down (-5%)"},
         {">",         "seek forward 10s"},
@@ -1843,23 +1847,25 @@ void TUI::draw_shortcuts(const AppState& state) {
         {"Ctrl-T",    "sleep timer (set / cancel)"},
         {"Ctrl-R",    "toggle loop on end"},
         {"Ctrl-Q",    "queue view"},
-        {"Ctrl-B",    "cycle backend (ytcui-dl → yt-dlp → ytcui-we)"},
+        {"Ctrl-B",    "next backend"},
         {"Ctrl-S",    "settings panel"},
         // actions
         {"r",         "resolution selector"},
         {"s",         "sort menu"},
         {"m",         "load more results"},
-        {"n",         "new playlist (in playlist view)"},
-        {"c",         "cycle playlist color tag (in playlists)"},
+        {"n",         "new playlist (in playlists)"},
+        {"c",         "playlist color (in playlists)"},
         {"q",         "quit"},
         {"?",         "this panel"},
     };
     int n = sizeof(bindings) / sizeof(bindings[0]);
-    int pw = 52, ph = n + 4;
+    // Two columns when one would not fit.
+    const int cols = (n + 4 > state.term_h - 2 && state.term_w >= 78) ? 2 : 1;
+    const int per_col = (n + cols - 1) / cols;
+    int pw = std::min(cols == 2 ? 100 : 60, state.term_w - 2);
+    int ph = std::min(per_col + 4, state.term_h - 2);
     int px = std::max(0, (state.term_w - pw) / 2);
     int py = std::max(0, (state.term_h - ph) / 2);
-    if (pw > state.term_w - 2) pw = state.term_w - 2;
-    if (ph > state.term_h - 2) ph = state.term_h - 2;
 
     // Draw border
     fill_rect(py, px, ph, pw, Color::BG);   // opaque background
@@ -1868,14 +1874,15 @@ void TUI::draw_shortcuts(const AppState& state) {
     print_at(py, px + (pw - 12) / 2, " Shortcuts ");
     attroff(COLOR_PAIR(Color::HEADER) | A_BOLD);
 
-    // Draw bindings
-    int max_rows = ph - 3;
-    for (int i = 0; i < n && i < max_rows; i++) {
+    const int col_w = (pw - 2) / cols, key_w = cols == 2 ? 11 : 14;
+    for (int i = 0; i < n; i++) {
+        const int row = i % per_col, x = px + 2 + (i / per_col) * col_w;
+        if (row >= ph - 3) continue;
         attron(COLOR_PAIR(Color::ACCENT) | A_BOLD);
-        print_at(py + 2 + i, px + 2, "%-22s", bindings[i].key);
+        print_at(py + 2 + row, x, "%s", utf8_truncate(bindings[i].key, key_w - 1).c_str());
         attroff(COLOR_PAIR(Color::ACCENT) | A_BOLD);
         attron(COLOR_PAIR(Color::STATS));
-        print_at(py + 2 + i, px + 24, "%s", bindings[i].action);
+        print_at(py + 2 + row, x + key_w, "%s", utf8_truncate(bindings[i].action, col_w - key_w - 2).c_str());
         attroff(COLOR_PAIR(Color::STATS));
     }
 

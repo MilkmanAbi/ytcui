@@ -657,7 +657,11 @@ int main(int argc, char* argv[]) {
         ytui::YouTube::configure_cookies(download_config.cookies_file);
         auto res = ytui::YouTube::download_both(video_id, out_dir);
         ytui::YouTube::shutdown();
-        return res.ok ? 0 : 1;
+        // The app turns these into a message.
+        if (res.ok) return 0;
+        if (res.error.find("ffmpeg not found") != std::string::npos) return 3;
+        if (res.error.find("overwriting an existing file") != std::string::npos) return 4;
+        return 1;
     }
 
     // ── Pre-scan for --no-update-check ────────────────────────────────────
@@ -904,6 +908,7 @@ int main(int argc, char* argv[]) {
 
     signal(SIGINT,  signal_handler);
     signal(SIGTERM, signal_handler);
+    signal(SIGHUP,  signal_handler);   // terminal closed: stop mpv, save the position
 
     int ret = app.run();
     app.force_cleanup(); // join App workers before shutting down shared services

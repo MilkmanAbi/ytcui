@@ -6,6 +6,7 @@
 #include "auth.h"
 #include "theme.h"
 #include "compat.h"
+#include "home_layout.h"
 #include "core/url.h"
 #include "core/share.h"
 #include "core/text.h"
@@ -51,12 +52,13 @@ static const AccelRow kAccelRows[] = {
 static const int kAccelCount = (int)(sizeof(kAccelRows)/sizeof(kAccelRows[0]));
 
 
-static inline void shell(const std::string& cmd) {
-    int r = system(cmd.c_str()); (void)r;
-}
-
 static const char* backend_name(BackendKind k) {
     return k == BackendKind::YtcuiDl ? "ytcui-dl" : k == BackendKind::YtcuiWe ? "ytcui-we" : "yt-dlp";
+}
+
+static BackendKind next_backend(BackendKind k) {
+    return k == BackendKind::YtcuiDl ? BackendKind::YtDlp
+         : k == BackendKind::YtDlp   ? BackendKind::YtcuiWe : BackendKind::YtcuiDl;
 }
 
 static Video entry_to_video(const VideoEntry& e) {
@@ -413,10 +415,11 @@ void App::refresh_playlist_names() {
         state_.playlist_names.push_back(pl.name + " (" + std::to_string(pl.videos.size()) + ")");
 }
 
-void App::show_playlist_picker() {
+void App::show_playlist_picker(const Video& v) {
     refresh_playlist_names();
+    pick_video_ = v;
     state_.playlist_pick_idx = 0;
-    state_.focus = Panel::PlaylistPick;
+    state_.open_popup(Panel::PlaylistPick);
 }
 
 void App::enter_playlist(const std::string& playlist_id) {
@@ -477,16 +480,17 @@ int App::run() {
         state_.timer_status = timer_.active() ? timer_.describe() : "";
 
         // Poll background download (non-blocking): notify when it finishes.
-        if (download_pid_ > 0) {
+        for (size_t i = 0; i < downloads_.size();) {
             int wstatus = 0;
-            pid_t r = ::waitpid(download_pid_, &wstatus, WNOHANG);
-            if (r == download_pid_) {
-                download_pid_ = -1;
-                if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0)
-                    state_.status_message = "Download complete! Files in ~/Downloads (^_^)b";
-                else
-                    state_.status_message = "Download failed — check ~/Downloads (;_;)";
-            }
+            const pid_t r = ::waitpid(downloads_[i], &wstatus, WNOHANG);
+            if (r == 0 || (r < 0 && errno == EINTR)) { ++i; continue; }
+            downloads_.erase(downloads_.begin() + (long)i);
+            const int code = r > 0 && WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+            state_.status_message =
+                code == 0 ? "Download complete! Files in ~/Downloads (^_^)b"
+              : code == 3 ? "Download failed: ffmpeg is not installed"
+              : code == 4 ? "Already in ~/Downloads (._.)"
+                          : "Download failed — check ~/Downloads (;_;)";
         }
 
         // ── Resolve UI mode ───────────────────────────────────────────────────
@@ -512,9 +516,9 @@ int App::run() {
         // ── Clamp playlist indices before render ──────────────────────────────
         if (!state_.current_playlist_id.empty()) {
             const Playlist* pl = library_.get_playlist(state_.current_playlist_id);
+            state_.playlist_video_count = pl ? (int)pl->videos.size() : 0;
             if (pl && !pl->videos.empty()) {
                 int n = (int)pl->videos.size();
-                state_.playlist_video_count = n;
                 state_.playlist_video_idx = std::clamp(state_.playlist_video_idx, 0, n - 1);
                 int max_vis = std::max(1, state_.term_h - 4 - 7 - 2);
                 if (state_.playlist_video_idx >= state_.playlist_video_scroll + max_vis)
@@ -533,6 +537,8 @@ int App::run() {
             int n_pl = (int)library_.playlists().size();
             if (n_pl > 0)
                 state_.selected_playlist = std::clamp(state_.selected_playlist, 0, n_pl - 1);
+            state_.playlist_scroll = scroll_to(state_.playlist_scroll, state_.selected_playlist,
+                                               home_layout(state_).rows, n_pl);
         }
 
         // ── Clamp home tab selection ──────────────────────────────────────────
@@ -548,6 +554,8 @@ int App::run() {
                 state_.home_selected_idx = std::clamp(state_.home_selected_idx, 0, home_max);
             else
                 state_.home_selected_idx = 0;
+            state_.home_scroll = scroll_to(state_.home_scroll, state_.home_selected_idx,
+                                           home_layout(state_).rows, home_max + 1);
         }
 
         // Refresh the settings-UI display snapshot so the TUI can render the
@@ -628,14 +636,11 @@ int App::run() {
             continue;
         }
 
-        // ── v5 modal panels ───────────────────────────────────────────────────
-        if (state_.show_timer_prompt) {
-            // TimerPrompt is rendered / handled via Panel::TimerPrompt focus;
-            // input_.handle already dispatches it via handle_timer_prompt().
-        }
-
         // Sleep timer prompt (default Ctrl-T, rebindable in Settings → Accelerators)
-        if (ch == config_.keys.timer && !state_.show_timer_prompt) {
+        const bool typing = state_.focus == Panel::NewPlaylist ||
+            (state_.ui_mode == 0 ? state_.focus == Panel::Search
+                                 : state_.stream_screen == (int)StreamScreen::Search);
+        if (ch == config_.keys.timer && !state_.show_timer_prompt && !(typing && ch >= 32)) {
             handle_timer_key();
             continue;
         }
@@ -648,16 +653,16 @@ int App::run() {
         }
         // Ctrl-B: backend cycle (ytcui-dl → yt-dlp → ytcui-we → ytcui-dl)
         if (ch == 0x02) {
-            {
-                BackendKind next = (state_.active_backend == BackendKind::YtcuiDl) ? BackendKind::YtDlp
-                                 : (state_.active_backend == BackendKind::YtDlp)   ? BackendKind::YtcuiWe
-                                 :                                                    BackendKind::YtcuiDl;
-                switch_backend(next);
-            }
+            switch_backend(next_backend(state_.active_backend));
             continue;
         }
 
         bool should_search = input_.handle(ch, state_);
+
+        // Left the playlist that was open.
+        if (state_.focus == Panel::Search || state_.focus == Panel::Tabs ||
+            state_.focus == Panel::Results || state_.focus == Panel::PlaylistList)
+            state_.current_playlist_id.clear();
 
         // ── Resolution menu requests (set by input.cpp, resolved here) ────────
         if (state_.res_menu_requested) {
@@ -716,7 +721,7 @@ int App::run() {
                 failed_in_a_row_ = 0;
                 start_play(v, queue_mode());
                 state_.show_queue = false;
-                state_.focus = Panel::Results;
+                state_.close_popup();
             } else {
                 state_.status_message = rgreet();
             }
@@ -729,7 +734,7 @@ int App::run() {
                                               std::max(0, (int)queue_.size() - 1));
                 if (queue_.empty()) {
                     state_.show_queue = false;
-                    state_.focus = Panel::Results;
+                    state_.close_popup();
                     state_.status_message = "Queue empty";
                 } else {
                     state_.status_message = "Removed from queue";
@@ -829,33 +834,13 @@ int App::run() {
                     title = saved[idx].title;
             }
 
-            if (!title.empty()) {
-                state_.search_query = title;
-                state_.status_message = "Searching: " + title + " (~_~)";
-                tui_.render(state_, &library_);
-                do_search();
-                state_.active_tab = Tab::Results;
-                state_.focus = Panel::Results;
-                state_.selected_result = 0;
-                state_.results_scroll  = 0;
-            } else {
-                state_.status_message = rgreet();
-            }
+            search_for(title);
         }
 
-        // ── Esc from Results → re-run the current search ──────────────────────
-        if (state_.status_message == "__RESEARCH__") {
-            if (!state_.search_query.empty()) {
-                state_.status_message = "Searching: " + state_.search_query + " (~_~)";
-                tui_.render(state_, &library_);
-                do_search();
-                state_.active_tab = Tab::Results;
-                state_.focus = Panel::Results;
-                state_.selected_result = 0;
-                state_.results_scroll  = 0;
-            } else {
-                state_.status_message = rgreet();
-            }
+        if (state_.status_message == "__HOME_CHANNEL__") {
+            const auto subs = library_.subscriptions();
+            const int i = state_.home_channel_idx;
+            search_for(i >= 0 && i < (int)subs.size() ? subs[i].title : "");
         }
 
         if (state_.status_message == "__BROWSER_PICKED__") {
@@ -914,68 +899,36 @@ int App::run() {
             const auto& pls = library_.playlists();
             int pick = state_.playlist_pick_idx;
             if (pick == 0) {
-                // "Create new playlist" selected
                 state_.new_playlist_name.clear();
+                state_.new_playlist_for_video = true;
                 state_.focus = Panel::NewPlaylist;
                 state_.status_message = rgreet();
             } else if (pick > 0 && pick <= (int)pls.size()) {
-                // Add to existing playlist
-                const std::string& pl_id = pls[pick - 1].id;
-                std::string vid, title, channel, ch_id, thumb;
-                int dur = 0;
-
-                if (!state_.current_playlist_id.empty() &&
-                    (state_.focus == Panel::PlaylistPick)) {
-                    // Copying from another playlist
-                    const Playlist* src = library_.get_playlist(state_.current_playlist_id);
-                    if (src && state_.playlist_video_idx < (int)src->videos.size()) {
-                        const auto& v = src->videos[state_.playlist_video_idx];
-                        vid = v.id; title = v.title; channel = v.channel;
-                        ch_id = v.channel_id; thumb = v.thumbnail_url; dur = v.duration_seconds;
-                    }
-                } else if (!state_.results.empty() &&
-                           state_.selected_result < (int)state_.results.size()) {
-                    const auto& v = state_.results[state_.selected_result];
-                    vid = v.id; title = v.title; channel = v.channel;
-                    ch_id = v.channel_id; thumb = v.thumbnail_url; dur = v.duration_seconds;
-                }
-
-                if (!vid.empty()) {
-                    if (library_.add_to_playlist(pl_id, vid, title, channel, ch_id, thumb, dur))
-                        state_.status_message = "Added to " + pls[pick - 1].name + " (^_^)b";
-                    else
-                        state_.status_message = "Already in that playlist (._.)";
-                }
-                state_.focus = Panel::Actions;
+                const Video& v = pick_video_;
+                const bool added = library_.add_to_playlist(pls[pick - 1].id, v.id, v.title, v.channel,
+                                                            v.channel_id, v.thumbnail_url, v.duration_seconds);
+                state_.status_message = added ? "Added to " + pls[pick - 1].name + " (^_^)b"
+                                              : "Already in that playlist (._.)";
+                state_.close_popup();
             } else {
                 state_.status_message = rgreet();
-                state_.focus = Panel::Actions;
+                state_.close_popup();
             }
         }
 
         // Create new playlist
         if (state_.status_message == "__CREATE_PLAYLIST__") {
-            if (!state_.new_playlist_name.empty()) {
-                std::string pl_id = library_.create_playlist(state_.new_playlist_name);
-                state_.status_message = "Created \"" + state_.new_playlist_name + "\" (^_^)";
-
-                // Auto-add current video if we got here from a picker
-                std::string vid, title, channel, ch_id, thumb;
-                int dur = 0;
-                if (!state_.results.empty() &&
-                    state_.selected_result < (int)state_.results.size()) {
-                    const auto& v = state_.results[state_.selected_result];
-                    vid = v.id; title = v.title; channel = v.channel;
-                    ch_id = v.channel_id; thumb = v.thumbnail_url; dur = v.duration_seconds;
-                    if (!vid.empty()) library_.add_to_playlist(pl_id, vid, title, channel, ch_id, thumb, dur);
-                }
-
-                state_.new_playlist_name.clear();
-                state_.focus = Panel::Actions;
+            const std::string pl_id = library_.create_playlist(state_.new_playlist_name);
+            state_.status_message = "Created \"" + state_.new_playlist_name + "\" (^_^)";
+            if (state_.new_playlist_for_video) {
+                const Video& v = pick_video_;
+                library_.add_to_playlist(pl_id, v.id, v.title, v.channel, v.channel_id,
+                                         v.thumbnail_url, v.duration_seconds);
             } else {
-                state_.status_message = rgreet();
-                state_.focus = Panel::PlaylistList;
+                state_.selected_playlist = (int)library_.playlists().size() - 1;
             }
+            state_.new_playlist_name.clear();
+            state_.close_popup();
         }
 
         // Playlist action menu executed
@@ -1002,7 +955,8 @@ int App::run() {
         }
 
         // Rebuild action lists dynamically
-        if (state_.actions_visible &&
+        const bool narrow_menu = state_.ui_mode == 1 && state_.stream_screen == (int)StreamScreen::MoreActions;
+        if ((state_.actions_visible || narrow_menu) &&
             state_.focus != Panel::BrowserPick &&
             state_.focus != Panel::SavePrompt  &&
             state_.focus != Panel::PlaylistPick &&
@@ -1029,6 +983,13 @@ int App::run() {
     remember_position();
     tui_.shutdown();
     return 0;
+}
+
+// Search for a title or channel picked from a list.
+void App::search_for(const std::string& query) {
+    if (query.empty()) { state_.status_message = rgreet(); return; }
+    state_.search_query = query;
+    do_search();
 }
 
 void App::do_search() {
@@ -1176,7 +1137,7 @@ void App::do_save(int choice) {
         // copy of ourselves (see main.cpp's --internal-download and the
         // comment there for why this is exec, not an in-process call or a
         // plain fork).
-        std::string dir = std::string(getenv("HOME")) + "/Downloads";
+        std::string dir = std::string(getenv("HOME") ? getenv("HOME") : ".") + "/Downloads";
         std::string exe = compat::self_exe_path(nullptr);
         pid_t pid = fork();
         if (pid == 0) {
@@ -1200,7 +1161,8 @@ void App::do_save(int choice) {
             _exit(127);
         }
         // Track the PID so the render loop can notify on completion.
-        if (pid > 0) download_pid_ = pid;
+        if (pid < 0) { state_.status_message = "Could not start the download"; return; }
+        downloads_.push_back(pid);
         state_.status_message = "Downloading MP4 + MP3 to ~/Downloads... (>w<)b";
     }
 }
@@ -1222,12 +1184,10 @@ void App::execute_action(Action action) {
         }
         case Action::OpenInBrowser:
             open_in_browser("https://www.youtube.com/watch?v=" + v.id);
-            state_.status_message = "Opened in browser (^_^)";
             break;
         case Action::ViewChannel:
             if (!v.channel_id.empty()) {
                 open_in_browser("https://www.youtube.com/channel/" + v.channel_id);
-                state_.status_message = "Opened channel (^_^)";
             } else state_.status_message = "No channel ID (._.)";
             break;
         case Action::SubscribeChannel:
@@ -1246,7 +1206,7 @@ void App::execute_action(Action action) {
             return;
         }
         case Action::AddToPlaylist:
-            show_playlist_picker();
+            show_playlist_picker(v);
             return;
         case Action::SaveToLibrary:
             state_.save_prompt_idx = 0;
@@ -1255,7 +1215,6 @@ void App::execute_action(Action action) {
         case Action::CopyURL: {
             std::string url = "https://www.youtube.com/watch?v=" + v.id;
             copy_to_clipboard(url);
-            state_.status_message = "URL copied! (^_~)b";
             return;
         }
         case Action::LoginBrowser:
@@ -1341,115 +1300,30 @@ void App::execute_playlist_action(Action action) {
             return;
         }
         case Action::AddToPlaylist:
-            show_playlist_picker();
+            show_playlist_picker(entry_to_video(v));
             return;
         case Action::OpenInBrowser:
             open_in_browser("https://www.youtube.com/watch?v=" + v.id);
-            state_.status_message = "Opened in browser (^_^)";
             break;
         case Action::CopyURL: {
             copy_to_clipboard("https://www.youtube.com/watch?v=" + v.id);
-            state_.status_message = "URL copied! (^_~)b";
             return;
         }
         default: break;
     }
 }
 
-// ─── Platform-correct browser open ────────────────────────────────────────────
-// BUG FIX: original code always used xdg-open, which doesn't exist on macOS.
-// macOS uses 'open'. Linux/BSD use 'xdg-open'.
-
 void App::open_in_browser(const std::string& url) {
     Log::write("open_in_browser: %s", url.c_str());
-#if defined(YTUI_MACOS)
-    shell("open '" + url + "' >/dev/null 2>&1 &");
-#else
-    shell("xdg-open '" + url + "' >/dev/null 2>&1 &");
-#endif
-}
-
-// ─── Clipboard copy ────────────────────────────────────────────────────────────
-// Uses fork+pipe+execvp directly — no shell(), no system(), no escaping.
-// shell()/system() are unreliable for clipboard tools inside ncurses because
-// they inherit a mangled terminal environment. Piping raw bytes via execvp
-// works correctly regardless of URL content (ampersands, quotes, etc.)
-//
-// Tool priority:
-//   macOS:          pbcopy   (built into macOS since 10.3, always present)
-//   Linux Wayland:  wl-copy  (from wl-clipboard package)
-//   Linux/BSD X11:  xclip    (xclip package)
-//   Linux/BSD X11:  xsel     (xsel package, fallback)
-//
-// We try tools in order and stop at the first success, so even on Wayland if
-// wl-copy isn't installed we fall through to xclip/xsel gracefully.
-
-static bool pipe_to_cmd(const std::string& text, const char* const argv[]) {
-    int pipefd[2];
-    if (pipe(pipefd) < 0) return false;
-
-    pid_t pid = fork();
-    if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return false; }
-
-    if (pid == 0) {
-        close(pipefd[1]);
-        dup2(pipefd[0], STDIN_FILENO);
-        close(pipefd[0]);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        execvp(argv[0], (char* const*)argv);
-        _exit(127);  // execvp failed (tool not found)
-    }
-
-    close(pipefd[0]);
-    ssize_t written = write(pipefd[1], text.data(), text.size());
-    close(pipefd[1]);
-
-    int status = 0;
-    waitpid(pid, &status, 0);
-
-    // Success = we wrote all bytes AND the tool exited 0
-    return written == (ssize_t)text.size()
-        && WIFEXITED(status)
-        && WEXITSTATUS(status) == 0;
+    state_.status_message = ytcui::share::open_in_browser(url) ? "Opened in browser (^_^)"
+                                                               : "No browser opener found (xdg-open)";
 }
 
 void App::copy_to_clipboard(const std::string& text) {
-    Log::write("copy_to_clipboard: %s", text.c_str());
-    bool ok = false;
-
-#if defined(YTUI_MACOS)
-    // pbcopy ships with macOS itself — always available, no install needed
-    { const char* a[] = {"pbcopy", nullptr};
-      ok = pipe_to_cmd(text, a);
-      Log::write("clipboard: pbcopy %s", ok ? "ok" : "failed"); }
-#else
-    // Try wl-copy first (Wayland). Works even if WAYLAND_DISPLAY isn't set
-    // in our env — the tool itself knows how to find the compositor socket.
-    if (!ok) {
-        const char* a[] = {"wl-copy", nullptr};
-        ok = pipe_to_cmd(text, a);
-        Log::write("clipboard: wl-copy %s", ok ? "ok" : "not found/failed");
-    }
-    // xclip (X11)
-    if (!ok) {
-        const char* a[] = {"xclip", "-selection", "clipboard", nullptr};
-        ok = pipe_to_cmd(text, a);
-        Log::write("clipboard: xclip %s", ok ? "ok" : "not found/failed");
-    }
-    // xsel (X11, fallback)
-    if (!ok) {
-        const char* a[] = {"xsel", "--clipboard", "--input", nullptr};
-        ok = pipe_to_cmd(text, a);
-        Log::write("clipboard: xsel %s", ok ? "ok" : "not found/failed");
-    }
-    if (!ok)
-        Log::write("clipboard: all tools failed — run 'ytcui --diag' for help");
-#endif
+    const auto& caps = TermCaps::get();
+    auto result = ytcui::share::copy(text, caps.id != TermId::AppleTerminal && !caps.in_multiplexer);
+    Log::write("clipboard: %s", result.detail.c_str());
+    state_.status_message = result.ok ? "URL copied! (^_~)b" : "Couldn't copy: " + result.detail;
 }
 
 // ─── In-app settings: live theme + accelerators (Ctrl-S) ──────────────────────
@@ -1501,10 +1375,14 @@ void App::handle_settings_key(int ch) {
         // Reserved / un-bindable keys. Binding any of these would break the app
         // or the terminal: Ctrl-C (SIGINT), Ctrl-Z (SIGTSTP), Ctrl-S (opens
         // this very panel), Ctrl-\ (SIGQUIT). Refuse and keep waiting.
-        if (ch == 3 || ch == 26 || ch == 0x13 || ch == 28) {
+        // The app's own fixed shortcuts (Ctrl-B, Q, R) can't be taken over either.
+        if (ch == 3 || ch == 26 || ch == 0x13 || ch == 28 || ch == 0x02 || ch == 0x11 || ch == 0x12) {
             const char* nm = (ch == 3)  ? "Ctrl-C" :
                              (ch == 26) ? "Ctrl-Z" :
-                             (ch == 0x13)? "Ctrl-S" : "Ctrl-\\";
+                             (ch == 0x13)? "Ctrl-S" :
+                             (ch == 0x02)? "Ctrl-B" :
+                             (ch == 0x11)? "Ctrl-Q" :
+                             (ch == 0x12)? "Ctrl-R" : "Ctrl-\\";
             char buf[64];
             snprintf(buf, sizeof(buf), "%s is reserved — press another key", nm);
             state_.settings_toast = buf;
@@ -1519,6 +1397,9 @@ void App::handle_settings_key(int ch) {
                      kAccelRows[state_.settings_sel].label,
                      Config::key_display(ch).c_str());
             state_.settings_toast = buf;
+            for (int i = 0; i < kAccelCount; i++)
+                if (i != state_.settings_sel && config_.keys.*(kAccelRows[i].field) == ch)
+                    state_.settings_toast += std::string(", also used for ") + kAccelRows[i].label;
         }
         state_.settings_capturing = false;
         return;
@@ -1530,6 +1411,11 @@ void App::handle_settings_key(int ch) {
         case 'q':
             state_.show_settings = false;
             config_.save();                 // persist theme + any binding changes
+            return;
+
+        case 0x02:                          // Ctrl-B, as in the main view
+            switch_backend(next_backend(config_.backend));
+            state_.settings_toast = state_.status_message;
             return;
 
         case '\t':                          // Tab switches sub-tabs
@@ -1614,10 +1500,8 @@ void App::handle_settings_key(int ch) {
                 // General tab: cycle values
                 if (state_.settings_sel == 0) {
                     // Backend: cycle ytcui-dl → yt-dlp → ytcui-we → ytcui-dl
-                    BackendKind next = (config_.backend == BackendKind::YtcuiDl) ? BackendKind::YtDlp
-                                     : (config_.backend == BackendKind::YtDlp)   ? BackendKind::YtcuiWe
-                                     :                                              BackendKind::YtcuiDl;
-                    switch_backend(next);
+                    switch_backend(next_backend(config_.backend));
+                    state_.settings_toast = state_.status_message;
                 } else if (state_.settings_sel == 1) {
                     // UI mode: cycle auto → normal → streamlined
                     if (config_.mode == "auto")          config_.mode = "normal";
@@ -1801,12 +1685,10 @@ void App::handle_timer_key() {
         return;
     }
     state_.show_timer_prompt = true;
-    state_.focus = Panel::TimerPrompt;
+    state_.open_popup(Panel::TimerPrompt);
 }
 
 void App::apply_timer_input() {
-    state_.show_timer_prompt = false;
-    state_.focus = Panel::Results;
     int secs = ytcui::parse_duration(state_.timer_prompt_input);
     if (secs <= 0) {
         state_.status_message = "Bad duration — try '30m' or '1h23m'";
@@ -1860,7 +1742,7 @@ void App::open_res_menu() {
         }
     }
     state_.show_res_menu = true;
-    state_.focus = Panel::ResMenu;
+    state_.open_popup(Panel::ResMenu);
 }
 
 void App::apply_resolution(int height) {
@@ -1869,8 +1751,6 @@ void App::apply_resolution(int height) {
     PlayerOptions opts = player_.get_options();
     opts.preferred_height = height;
     player_.set_options(opts);
-    state_.show_res_menu = false;
-    state_.focus = Panel::Results;
     std::string label = (height == 0) ? "auto" : std::to_string(height) + "p";
     state_.status_message = "Quality: " + label;
     // Restart at the same spot to apply it.
