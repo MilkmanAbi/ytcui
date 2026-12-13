@@ -10,9 +10,13 @@
 // Falls back to --colors=none monochrome if COLORS < 256 or COLOR_PAIRS < 273.
 // ─────────────────────────────────────────────────────────────────────────────
 
+#include <deque>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include <utility>
+#include <signal.h>
 #include <sstream>
 #include <cstdio>
 #include <cstdlib>
@@ -113,37 +117,76 @@ public:
         return system("which chafa > /dev/null 2>&1") == 0;
     }
 
-    // ── Download (async, fork+exec) ──────────────────────────────────────────
-    static void download_async(const std::string& video_id, const std::string& url) {
-        if (url.empty() || !valid_id(video_id) || is_cached(video_id)) return;
-        mkdir_p(cache_dir());
-        std::string path = thumb_path(video_id);
-        std::string hq   = "https://i.ytimg.com/vi/" + video_id + "/hqdefault.jpg";
-        pid_t pid = fork();
-        if (pid == 0) {
-            int dn = open("/dev/null", O_RDWR);
-            if (dn >= 0) { dup2(dn,0); dup2(dn,1); dup2(dn,2); close(dn); }
-            pid_t curl = fork();
-            if (curl == 0) {
-                execlp("curl", "curl", "-fsL", "--proto", "=https,http", "-o", path.c_str(),
-                       "--max-time", "8", "--", url.c_str(), nullptr);
-                _exit(127);
-            }
-            int status = 0;
-            if (curl > 0) while (waitpid(curl, &status, 0) < 0 && errno == EINTR) {}
-            struct stat st{};
-            if (curl > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-                stat(path.c_str(), &st) == 0 && st.st_size > 1024) _exit(0);
-            execlp("curl", "curl", "-fsL", "--proto", "=https,http", "-o", path.c_str(),
-                   "--max-time", "8", "--", hq.c_str(), nullptr);
-            _exit(1);
+    // ── Download ─────────────────────────────────────────────────────────────
+    // At most kMaxDownloads curls run at a time, each tracked by pid: only our
+    // own children are reaped here, never mpv or a video download.
+    // want() replaces the waiting list, so whatever is on screen goes first.
+    struct Job { std::string id, url; bool fallback = false; };
+    static constexpr size_t kMaxDownloads = 4;
+
+    static void want(const std::vector<std::pair<std::string, std::string>>& items) {
+        auto& d = downloads();
+        d.waiting.clear();
+        for (const auto& [id, url] : items) {
+            if (!valid_id(id) || is_cached(id) || d.failed.count(id)) continue;
+            bool busy = false;
+            for (const auto& r : d.running) busy |= r.second.id == id;
+            if (!busy) d.waiting.push_back({id, url.empty() ? thumb_url(id, "maxresdefault") : url});
         }
-        (void)pid;
     }
 
-    static void download_batch(const std::vector<std::pair<std::string,std::string>>& items) {
-        for (const auto& [id, url] : items) download_async(id, url);
-        int st; while (waitpid(-1, &st, WNOHANG) > 0) {}
+    // Collect finished downloads and start waiting ones. Never blocks.
+    static void pump() {
+        auto& d = downloads();
+        for (auto it = d.running.begin(); it != d.running.end();) {
+            int status = 0;
+            const pid_t r = waitpid(it->first, &status, WNOHANG);
+            if (r == 0 || (r < 0 && errno == EINTR)) { ++it; continue; }
+            Job job = it->second;
+            it = d.running.erase(it);
+            struct stat st{};
+            const std::string part = part_path(job.id);
+            if (r > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+                stat(part.c_str(), &st) == 0 && st.st_size > 1024 &&
+                rename(part.c_str(), thumb_path(job.id).c_str()) == 0) continue;
+            unlink(part.c_str());
+            // Not every video has the largest size.
+            if (!job.fallback) d.waiting.push_front({job.id, thumb_url(job.id, "hqdefault"), true});
+            else d.failed.insert(job.id);
+        }
+        while (!d.waiting.empty() && d.running.size() < kMaxDownloads) {
+            Job job = d.waiting.front();
+            d.waiting.pop_front();
+            mkdir_p(cache_dir());
+            // Built before the fork: the child of a threaded process should
+            // not allocate.
+            const std::string part = part_path(job.id);
+            const char* argv[] = {"curl", "-fsL", "--proto", "=https,http", "-o", part.c_str(),
+                                  "--max-time", "8", "--", job.url.c_str(), nullptr};
+            const pid_t pid = fork();
+            if (pid == 0) {
+                setpgid(0, 0);
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+                execvp("curl", const_cast<char* const*>(argv));
+                _exit(127);
+            }
+            if (pid < 0) return;
+            d.running[pid] = job;
+        }
+    }
+
+    static bool idle() { return downloads().running.empty() && downloads().waiting.empty(); }
+
+    static void cancel() {
+        auto& d = downloads();
+        d.waiting.clear();
+        for (const auto& [pid, job] : d.running) {
+            kill(pid, SIGKILL);
+            waitpid(pid, nullptr, 0);
+            unlink(part_path(job.id).c_str());
+        }
+        d.running.clear();
     }
 
     // ── ANSI parser ───────────────────────────────────────────────────────────
@@ -224,9 +267,8 @@ public:
         if (!TermCaps::get().unicode) args.insert(args.end(), {"--symbols", "ascii"});
         args.insert(args.end(), {"--", path});
         auto rendered = ytcui::proc::run(args, 5000, 16u * 1024 * 1024);
-        if (!rendered.ok()) return {};
-        const auto& raw = rendered.out;
-        ThumbData result = parse_ansi(raw);
+        // Failures are cached too, or a bad image would run chafa every frame.
+        ThumbData result = rendered.ok() ? parse_ansi(rendered.out) : ThumbData{};
         cache.put(key, result);
         return result;
     }
@@ -245,8 +287,7 @@ public:
         if (!TermCaps::get().unicode) args.insert(args.end(), {"--symbols", "ascii"});
         args.insert(args.end(), {"--", path});
         auto rendered = ytcui::proc::run(args, 5000, 16u * 1024 * 1024);
-        if (!rendered.ok()) return "";
-        std::string result = std::move(rendered.out);
+        std::string result = rendered.ok() ? std::move(rendered.out) : std::string();
         cache.put(key, result);
         return result;
     }
@@ -470,8 +511,8 @@ public:
             args.push_back("--font-ratio=" + std::to_string(cell_px_w()) + "/" + std::to_string(cell_px_h()));
         args.insert(args.end(), {"--", path});
         auto rendered = ytcui::proc::run(args, 5000, 16u * 1024 * 1024);
-        if (!rendered.ok()) return "";
-        auto out = std::move(rendered.out);
+        std::string out = rendered.ok() ? std::move(rendered.out) : std::string();
+        cache.put(key, out);
         return out;
     }
 
@@ -487,6 +528,19 @@ public:
     }
 
 private:
+    struct Downloads {
+        std::deque<Job> waiting;
+        std::map<pid_t, Job> running;
+        std::set<std::string> failed;   // don't keep retrying these
+    };
+    static Downloads& downloads() { static Downloads d; return d; }
+    static std::string thumb_url(const std::string& id, const char* size) {
+        return "https://i.ytimg.com/vi/" + id + "/" + size + ".jpg";
+    }
+    static std::string part_path(const std::string& id) {
+        return thumb_path(id) + "." + std::to_string(getpid()) + ".part";
+    }
+
 #ifdef USE_LIBSIXEL
     // Encode a cached image file to a SIXEL byte-string using libsixel's
     // high-level encoder (the same path img2sixel uses). cols/rows are cell

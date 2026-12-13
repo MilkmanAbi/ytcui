@@ -140,6 +140,7 @@ App::App(Theme theme, SbFetch fetch) : sb_fetch_(std::move(fetch)) {
 App::~App() { force_cleanup(); }
 void App::force_cleanup() {
     if (sb_worker_.joinable()) sb_worker_.join();
+    Thumbnails::cancel();
     player_.stop(); tui_.shutdown();
 }
 void App::set_player_options(const PlayerOptions& opts) { player_.set_options(opts); }
@@ -416,18 +417,6 @@ void App::enter_playlist(const std::string& playlist_id) {
     state_.playlist_video_scroll = 0;
     state_.focus = Panel::PlaylistView;
     state_.actions_visible = false;
-
-    // Prefetch thumbnails for playlist videos
-    if (state_.thumbs_available) {
-        const Playlist* pl = library_.get_playlist(playlist_id);
-        if (pl) {
-            std::vector<std::pair<std::string, std::string>> items;
-            for (const auto& v : pl->videos)
-                if (!v.id.empty() && !v.thumbnail_url.empty())
-                    items.push_back({v.id, v.thumbnail_url});
-            Thumbnails::download_batch(items);
-        }
-    }
 }
 
 int App::run() {
@@ -583,6 +572,7 @@ int App::run() {
             }
         }
 
+        update_thumbnails();
         tui_.render(state_, &library_);
 
         int ch = getch();
@@ -1054,7 +1044,6 @@ void App::do_search() {
             state_.active_tab      = Tab::Results;
             state_.focus           = Panel::Actions;
             state_.status_message  = "Direct link — press Enter to play (^_^)";
-            prefetch_thumbnails();
             return;
         }
     }
@@ -1088,7 +1077,6 @@ void App::do_search() {
         state_.status_message = std::to_string(state_.results.size()) + " results";
         state_.active_tab = Tab::Results;
         state_.focus = Panel::Results;
-        prefetch_thumbnails();
     }
 }
 
@@ -1116,16 +1104,34 @@ void App::load_more_results() {
     state_.results_scroll  = first;   // the renderer clamps this
     state_.status_message  = std::to_string(more.size()) + " more, " +
                              std::to_string(state_.results.size()) + " in total";
-    prefetch_thumbnails();
 }
 
-void App::prefetch_thumbnails() {
+// Fetch the thumbnails around the cursor. Runs every frame; only a moved
+// cursor or a changed list costs anything.
+void App::update_thumbnails() {
     if (!state_.thumbs_available) return;
+
     std::vector<std::pair<std::string, std::string>> items;
-    for (const auto& v : state_.results)
-        if (!v.id.empty() && !v.thumbnail_url.empty())
-            items.push_back({v.id, v.thumbnail_url});
-    Thumbnails::download_batch(items);
+    auto around = [&](const auto& list, int selected) {
+        const int n = (int)list.size();
+        for (int step : {0, 1, 2, 3, 4, 5, 6, -1, -2})
+            if (int i = selected + step; i >= 0 && i < n)
+                items.push_back({list[i].id, list[i].thumbnail_url});
+    };
+    if (state_.ui_mode == 1 && state_.stream_screen == (int)StreamScreen::Playing)
+        items.push_back({state_.stream_now.id, state_.stream_now.thumbnail_url});
+    const Playlist* pl = state_.focus == Panel::PlaylistView || state_.focus == Panel::PlaylistActions
+                       ? library_.get_playlist(state_.current_playlist_id) : nullptr;
+    if (pl) around(pl->videos, state_.playlist_video_idx);
+    else    around(state_.results, state_.selected_result);
+
+    std::string key;
+    for (const auto& item : items) key += item.first + ' ';
+    if (key != thumbs_wanted_) {
+        thumbs_wanted_ = std::move(key);
+        Thumbnails::want(items);
+    }
+    Thumbnails::pump();
 }
 
 void App::show_browser_picker() {

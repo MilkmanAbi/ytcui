@@ -53,12 +53,46 @@ int main() {
     CHECK(before == after); CHECK(nlohmann::json::parse(after).size() == 1);
     std::string bin = dir + "/bin"; std::filesystem::create_directories(bin);
     std::string marker = std::string(directory) + "/injection-marker";
-    { std::ofstream f(bin + "/curl"); f << "#!/bin/sh\nexit 0\n"; }
+    // A curl that fails for "maxres" urls, stalls for "slow" ones, and otherwise
+    // writes 2000 bytes. Every start is logged.
+    const std::string starts = dir + "/starts";
+    {
+        std::ofstream f(bin + "/curl");
+        f << "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; url=$1; shift; done\n"
+             "echo \"$url\" >> \"" << starts << "\"\n"
+             "case $url in *maxres*) exit 22 ;; *slow*) printf x > \"$out\"; exec sleep 30 ;; esac\n"
+             "/bin/dd if=/dev/zero of=\"$out\" bs=1000 count=2 2>/dev/null || /usr/bin/dd if=/dev/zero of=\"$out\" bs=1000 count=2 2>/dev/null\n";
+    }
     chmod((bin + "/curl").c_str(), 0755);
-    setenv("PATH", bin.c_str(), 1);
-    ytui::Thumbnails::download_async("fixture", "https://fixture.invalid/x'; touch " + marker + "; #");
-    while (waitpid(-1, &status, 0) > 0) {}
+    const std::string old_path = getenv("PATH");
+    setenv("PATH", (bin + ":" + old_path).c_str(), 1);
+    using ytui::Thumbnails;
+    auto settle = [] { for (int i = 0; i < 400 && !Thumbnails::idle(); ++i) { Thumbnails::pump(); usleep(10000); } };
+    auto count_starts = [&] { std::ifstream f(starts); int n = 0; for (std::string l; std::getline(f, l);) ++n; return n; };
+    // Another child that has already exited must still be there for its owner.
+    const pid_t other = fork();
+    if (other == 0) _exit(7);
+    Thumbnails::want({{"fixture", "https://fixture.invalid/x'; touch " + marker + "; #"},
+                      {"smallonly", ""}, {"../../escape", ""}});
+    settle();
+    CHECK(Thumbnails::idle());
     CHECK(!std::filesystem::exists(marker));
+    CHECK(Thumbnails::is_cached("fixture"));
+    CHECK(Thumbnails::is_cached("smallonly"));    // through the smaller size
+    CHECK_EQ(count_starts(), 3);
+    CHECK(waitpid(other, &status, 0) == other && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+    // Never more than four at once, and nothing half written left behind.
+    std::vector<std::pair<std::string, std::string>> many;
+    for (int i = 0; i < 50; ++i) many.push_back({"many" + std::to_string(i), "https://slow.invalid/"});
+    Thumbnails::want(many);
+    for (int i = 0; i < 30; ++i) { Thumbnails::pump(); usleep(10000); }
+    CHECK_EQ(count_starts(), 3 + (int)Thumbnails::kMaxDownloads);
+    CHECK(!Thumbnails::is_cached("many0"));
+    Thumbnails::cancel();
+    CHECK(Thumbnails::idle());
+    int files = 0;
+    for (const auto& e : std::filesystem::directory_iterator(Thumbnails::cache_dir())) { (void)e; ++files; }
+    CHECK_EQ(files, 2);
     CHECK(ytui::Thumbnails::thumb_path("../../escape").empty());
     CHECK(ytui::Thumbnails::thumb_path("fixture").find(dir) == 0);
     std::filesystem::remove_all(directory);

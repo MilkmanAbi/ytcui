@@ -69,7 +69,8 @@ private:
     void execute_playlist_action(Action action);
     void open_in_browser(const std::string& url);
     void copy_to_clipboard(const std::string& text);
-    void prefetch_thumbnails();
+    void update_thumbnails();
+    std::string thumbs_wanted_;
     void resolve_graphics();
     // Force-disable features the terminal can't actually do (colour, chafa,
     // sixel/kitty/iterm), unless config.force_features overrides. Pass
