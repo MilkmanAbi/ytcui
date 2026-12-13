@@ -69,7 +69,8 @@ say ""
 say "${B}  ytcui installer${R}"
 say "${DIM}  a terminal YouTube client${R}"
 
-BACKEND="ytcuidl"
+BACKEND=0          # what config.json stores: 0 ytcui-dl, 1 yt-dlp, 2 ytcui-we
+BACKEND_NAME="ytcui-dl"
 THEME="default"
 NO_HA=0
 PKG_MGR=""
@@ -99,8 +100,13 @@ else
 
     c="$(ask "Which video backend?" \
              "ytcui-dl  [built-in, no external deps, Experimental]" \
-             "yt-dlp    [mature, needs yt-dlp installed]")"
-    if [ "$c" = 2 ]; then BACKEND="ytdlp"; else BACKEND="ytcuidl"; fi
+             "yt-dlp    [mature, needs yt-dlp installed]" \
+             "ytcui-we  [built-in, needs Node.js 23.5 or newer]")"
+    case "$c" in
+        2) BACKEND=1; BACKEND_NAME="yt-dlp" ;;
+        3) BACKEND=2; BACKEND_NAME="ytcui-we" ;;
+    esac
+    say "${DIM}  (changeable anytime in-app with Ctrl-B)${R}"
 
     say ""
     say "${B}Pick a colour theme${R}  ${DIM}(changeable anytime in-app with Ctrl-S)${R}"
@@ -143,23 +149,21 @@ else
     fi
 
     head_ "Ready to install"
-    say "  backend      ${CY}${BACKEND}${R}"
+    say "  backend      ${CY}${BACKEND_NAME}${R}"
     say "  theme        ${CY}${THEME}${R}"
     say "  hw accel     ${CY}$([ "$NO_HA" = 1 ] && echo off || echo on)${R}"
     [ -n "$PKG_MGR" ] && say "  pkg manager  ${CY}${PKG_MGR}${R}"
     confirm "Proceed?" y || { say "${YE}cancelled.${R}"; exit 0; }
 fi
 
-# Backend -> Makefile include (survives OIS's sudo re-exec for --system).
-printf 'BACKEND = %s\n' "$BACKEND" > "$SELF/.ytcui-build.conf"
-
-# Theme + HW accel -> config.json seed (only if absent; never clobber).
+# Answers -> config.json. An existing file only gets the theme and backend.
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ytcui"
 CFG="$CFG_DIR/config.json"
 if [ ! -f "$CFG" ]; then
     mkdir -p "$CFG_DIR"
     {
         printf '{\n'
+        printf '  "backend": %s,\n' "$BACKEND"
         printf '  "theme": "%s",\n' "$THEME"
         printf '  "no_hardware_accel": %s\n' "$([ "$NO_HA" = 1 ] && echo true || echo false)"
         printf '}\n'
@@ -167,11 +171,16 @@ if [ ! -f "$CFG" ]; then
     say "${DIM}  wrote $CFG${R}"
 else
     if [ "$INTERACTIVE" = 1 ] && command -v sed >/dev/null 2>&1; then
-        if grep -q '"theme"' "$CFG" 2>/dev/null; then
-            tmp="$CFG.ois-tmp.$$"
-            sed "s/\"theme\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"theme\": \"$THEME\"/" "$CFG" > "$tmp" \
-                && mv "$tmp" "$CFG" && say "${DIM}  updated theme in existing $CFG${R}"
+        tmp="$CFG.ois-tmp.$$"
+        if grep -q '"backend"[[:space:]]*:' "$CFG"; then
+            edit="s/\"backend\"[[:space:]]*:[[:space:]]*[0-9]*/\"backend\": $BACKEND/"
+        else
+            edit="1,/{/s/{/{ \"backend\": $BACKEND,/"
         fi
+        # Written back with cat so a symlinked config stays a symlink.
+        sed -e "s/\"theme\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"theme\": \"$THEME\"/" -e "$edit" "$CFG" > "$tmp" \
+            && cat "$tmp" > "$CFG" && say "${DIM}  updated theme and backend in existing $CFG${R}"
+        rm -f "$tmp"
     fi
 fi
 

@@ -33,12 +33,11 @@ VERSION := $(shell cat VERSION 2>/dev/null || echo "5.0.0")
 
 .PHONY: all clean install uninstall version tests
 
-all: $(BUILD_DIR)/ytcui
+# The + passes make's -j on to the build.
+all: $(BUILD_DIR)/CMakeCache.txt
+	+cmake --build $(BUILD_DIR) --target ytcui ytcui-we
 	cp $(BUILD_DIR)/ytcui ./ytcui
 	@echo "Build complete: ./ytcui (v$(VERSION))"
-
-$(BUILD_DIR)/ytcui: $(BUILD_DIR)/CMakeCache.txt
-	cmake --build $(BUILD_DIR)
 
 $(BUILD_DIR)/CMakeCache.txt:
 	cmake -B $(BUILD_DIR) $(CMAKE_GENERATOR) \
@@ -49,18 +48,18 @@ clean:
 	@echo "Clean complete"
 
 tests: $(BUILD_DIR)/CMakeCache.txt
-	cmake --build $(BUILD_DIR)
+	+cmake --build $(BUILD_DIR)
 	ctest --test-dir $(BUILD_DIR) --output-on-failure
 
 install: all
 	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m 755 ytcui $(DESTDIR)$(PREFIX)/bin/
+	install -m 755 ytcui $(BUILD_DIR)/ytcui-we $(DESTDIR)$(PREFIX)/bin/
 	install -d $(DESTDIR)$(PREFIX)/share/ytcui
 	install -m 644 VERSION $(DESTDIR)$(PREFIX)/share/ytcui/
 	@echo "Installed to $(DESTDIR)$(PREFIX)/bin/ytcui"
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/ytcui
+	rm -f $(DESTDIR)$(PREFIX)/bin/ytcui $(DESTDIR)$(PREFIX)/bin/ytcui-we
 	rm -rf $(DESTDIR)$(PREFIX)/share/ytcui
 	@echo "Uninstalled"
 

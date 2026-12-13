@@ -30,7 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04   # older glibc, so the binary runs on more systems
             platform: linux-x86_64
             arch: x86_64
           - os: macos-15

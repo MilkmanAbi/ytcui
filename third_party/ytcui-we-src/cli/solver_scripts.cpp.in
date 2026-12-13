@@ -1,0 +1,13 @@
+// Generated from vendor/ejs by CMake.
+#include <string>
+
+static const char lib[] = R"ejs(@YTCUI_SOLVER_LIB@)ejs";
+static const char core[] = R"ejs(@YTCUI_SOLVER_CORE@)ejs";
+
+const char *embedded_solver_script(const std::string &name) {
+  if (name == "yt.solver.lib.js")
+    return lib;
+  if (name == "yt.solver.core.js")
+    return core;
+  return nullptr;
+}

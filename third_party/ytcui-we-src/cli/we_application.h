@@ -97,8 +97,11 @@ inline void we_extractor_args(WeOptions &o, const std::string &input) {
       throw std::runtime_error("unsupported extractor argument: " + key);
   }
 }
+const char *embedded_solver_script(const std::string &name); // solver_scripts.cpp.in
+
 inline WeOptions we_options(int argc, char **argv) {
   WeOptions o;
+  ytwe::embedded_script = embedded_solver_script;
   auto exe = ytwe::executable_path(argv[0]);
   o.solver.directory = exe.parent_path() / "vendor/ejs";
   if (!std::filesystem::exists(o.solver.directory))
@@ -704,9 +707,9 @@ inline int we_application(int argc, char **argv) {
   try {
     auto options = we_options(argc, argv);
     if (options.check_runtime) {
-      const auto script = ytwe::read_file(options.solver.directory / "yt.solver.lib.js") +
+      const auto script = options.solver.script("yt.solver.lib.js") +
           "\nObject.assign(globalThis, lib);\n" +
-          ytwe::read_file(options.solver.directory / "yt.solver.core.js") +
+          options.solver.script("yt.solver.core.js") +
           "\nif(typeof jsc !== 'function') throw Error('missing jsc'); console.log('ytcui-ejs-ready');\n";
       if (ytwe::run_js(options.solver.runtime, script) != "ytcui-ejs-ready\n")
         throw std::runtime_error("unexpected EJS runtime self-test output");

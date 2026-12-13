@@ -28,8 +28,19 @@ inline std::string run_js(const std::string &runtime, const std::string &script,
         "JS challenge solver failed; Node >=23.5 is required");
   return result.output;
 }
+// Set by the CLI to the solver scripts built into it, which are used when there
+// is no copy on disk.
+inline const char *(*embedded_script)(const std::string &name) = nullptr;
+
 class JsSolver {
 public:
+  std::string script(const std::string &name) const {
+    std::error_code ec;
+    if (!std::filesystem::exists(directory / name, ec) && embedded_script)
+      if (const char *text = embedded_script(name))
+        return text;
+    return read_file(directory / name);
+  }
   std::string runtime = "node";
   Cache cache;
   std::filesystem::path directory = "vendor/ejs";
@@ -78,12 +89,12 @@ public:
       request.end().end();
     }
     request.end().end();
-    auto script = read_file(directory / "yt.solver.lib.js") +
+    auto source = script("yt.solver.lib.js") +
                   "\nObject.assign(globalThis, lib);\n" +
-                  read_file(directory / "yt.solver.core.js") +
+                  script("yt.solver.core.js") +
                   "\nconsole.log(JSON.stringify(jsc(" + request.str() +
                   ")));\n";
-    auto body = run_js(runtime, script);
+    auto body = run_js(runtime, source);
     auto root = yj::parse(body);
     if (str(yj::get(root, "type")) == "error")
       throw std::runtime_error("EJS: " + str(yj::get(root, "error")));

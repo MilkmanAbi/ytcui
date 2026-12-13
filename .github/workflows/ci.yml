@@ -54,7 +54,7 @@ jobs:
   # ── Linux: Clang matrix ──────────────────────────────────────────────────────
   linux-clang:
     name: Linux clang-${{ matrix.clang }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # newer images have no clang-16
     strategy:
       fail-fast: false
       matrix:

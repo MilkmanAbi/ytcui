@@ -10,6 +10,13 @@ foreach(binary ytcui ytcui-we)
         message(FATAL_ERROR "installed ${binary} failed")
     endif()
 endforeach()
+# The companion also has to work as a single copied file.
+file(COPY "${prefix}/bin/ytcui-we" DESTINATION "${BUILD_DIR}/install-alone")
+execute_process(COMMAND "${BUILD_DIR}/install-alone/ytcui-we" --check-runtime
+    WORKING_DIRECTORY "${BUILD_DIR}/install-alone" RESULT_VARIABLE result ERROR_VARIABLE error)
+if(NOT result EQUAL 0 AND error MATCHES "cannot read")
+    message(FATAL_ERROR "ytcui-we needs files beside it: ${error}")
+endif()
 foreach(asset yt.solver.core.js yt.solver.lib.js)
     if(NOT EXISTS "${prefix}/share/ytcui-we/ejs/${asset}")
         message(FATAL_ERROR "missing installed EJS asset ${asset}")

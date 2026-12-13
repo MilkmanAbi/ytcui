@@ -8,7 +8,14 @@ add_library(pugixml_we STATIC vendor/pugixml/pugixml.cpp)
 target_include_directories(pugixml_we PUBLIC vendor/pugixml)
 set_target_properties(pugixml_we PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-add_executable(ytcui-we cli/ytcui-we.cpp)
+# Build the solver scripts into the binary, so it works wherever it is copied.
+file(READ vendor/ejs/yt.solver.lib.js  YTCUI_SOLVER_LIB)
+file(READ vendor/ejs/yt.solver.core.js YTCUI_SOLVER_CORE)
+configure_file(cli/solver_scripts.cpp.in solver_scripts.cpp @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    vendor/ejs/yt.solver.lib.js vendor/ejs/yt.solver.core.js)
+
+add_executable(ytcui-we cli/ytcui-we.cpp ${CMAKE_CURRENT_BINARY_DIR}/solver_scripts.cpp)
 target_include_directories(ytcui-we PRIVATE
     include
     vendor/pugixml
