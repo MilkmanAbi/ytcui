@@ -1,4 +1,4 @@
-# ytcui 5.0.4 (=^･ω･^=)
+# ytcui 5.0.5 (=^･ω･^=)
 
 > ytcui-dl working again, and ytcui-we implemented!!
 

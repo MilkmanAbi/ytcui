@@ -2,7 +2,7 @@
 
 All notable changes to ytcui will be documented in this file.
 
-## [Unreleased]
+## [5.0.5] - 2026-12-14
 
 ### Added
 - `m` in the results loads more of the same search, without repeats (#10).
